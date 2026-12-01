@@ -1279,12 +1279,21 @@ def validate_dflash_request(req: Req, enable_overlap: bool) -> Optional[str]:
             unsupported.append("logit_bias")
         if req.sampling_params.min_p > 0:
             unsupported.append("min_p")
+        backend = get_spec().speculative_draft_attention_backend
+        if backend == "ascend":
+            if getattr(req, "custom_logit_processor", None):
+                unsupported.append("custom_logit_processor")
+            for name, default in (
+                ("min_new_tokens", 0),
+                ("frequency_penalty", 0.0),
+                ("presence_penalty", 0.0),
+                ("repetition_penalty", 1.0),
+            ):
+                if getattr(req.sampling_params, name, default) != default:
+                    unsupported.append(name)
         if unsupported:
             return f"DMTP does not support {', '.join(unsupported)}."
-        if (
-            get_spec().speculative_draft_attention_backend == "ascend"
-            and req.sampling_params.top_k != 1
-        ):
+        if backend == "ascend" and req.sampling_params.top_k != 1:
             return "Ascend DMTP requires greedy sampling (top_k=1 or temperature=0)."
 
     return None

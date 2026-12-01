@@ -61,6 +61,8 @@ def validate_recipe():
     if cfg("quantization") is not None:
         raise ValueError("DMTP requires unquantized weights")
     if backend == "ascend":
+        if cfg("enable_strict_thinking"):
+            raise ValueError("Ascend DMTP does not support enable_strict_thinking")
         if cfg("enable_hierarchical_cache"):
             raise ValueError("Ascend DMTP does not support HiCache")
         if not cuda_graph_fully_disabled() or not cfg("disable_overlap_schedule"):

@@ -333,6 +333,104 @@ class NativeKVLayoutTests(unittest.TestCase):
         self.assertEqual(write.window_locs["window"].tolist(), [3])
 
 
+class PrivateStateBudgetTests(unittest.TestCase):
+    @staticmethod
+    def make_kvc():
+        return SimpleNamespace(
+            is_draft_worker=False,
+            spec_algorithm=SimpleNamespace(is_dflash_family=lambda: True),
+            model_config=SimpleNamespace(hidden_size=5120),
+            model_dtype=torch.bfloat16,
+        )
+
+    def test_private_cell_charges_native_kv_and_hidden_only_for_dmtp_target(self):
+        from unittest.mock import patch
+
+        from sglang.srt.model_executor.pool_configurator import (
+            _dmtp_private_cell_size,
+        )
+
+        kvc = self.make_kvc()
+        with patch.dict("os.environ", {"SGLANG_DMTP_T1_RESIDUAL": "1"}):
+            self.assertEqual(_dmtp_private_cell_size(kvc, 2048), 12288)
+            kvc.is_draft_worker = True
+            self.assertEqual(_dmtp_private_cell_size(kvc, 2048), 0)
+            kvc.is_draft_worker = False
+            kvc.spec_algorithm.is_dflash_family = lambda: False
+            self.assertEqual(_dmtp_private_cell_size(kvc, 2048), 0)
+        with patch.dict("os.environ", {"SGLANG_DMTP_T1_RESIDUAL": "0"}):
+            self.assertEqual(_dmtp_private_cell_size(self.make_kvc(), 2048), 0)
+
+    def test_default_configurator_prices_one_native_attention_layer(self):
+        from unittest.mock import patch
+
+        from sglang.srt.model_executor.pool_configurator import (
+            DefaultPoolConfigurator,
+        )
+
+        configurator = DefaultPoolConfigurator.__new__(DefaultPoolConfigurator)
+        kvc = self.make_kvc()
+        with (
+            patch.dict("os.environ", {"SGLANG_DMTP_T1_RESIDUAL": "1"}),
+            patch.object(
+                configurator, "_compute_cell_size", return_value=2048
+            ) as compute,
+        ):
+            self.assertEqual(configurator._dmtp_private_cell_size(kvc), 12288)
+        compute.assert_called_once_with(kvc, 1)
+
+    def test_hybrid_configurator_includes_private_state_in_total_cell(self):
+        from unittest.mock import patch
+
+        from sglang.srt.model_executor.pool_configurator import (
+            HybridSWAPoolConfigurator,
+            _dmtp_private_cell_size,
+        )
+
+        configurator = HybridSWAPoolConfigurator.__new__(HybridSWAPoolConfigurator)
+        configurator._full_layers_num = 1
+        configurator._swa_layers_num = 0
+        configurator._draft_full_layers_num = 0
+        configurator._draft_swa_layers_num = 0
+        configurator._draft_swa_full_layers_num = 0
+        configurator._full_per_token = 2048
+        configurator._swa_per_token = 0
+        configurator._draft_cell_size = 0
+        configurator._draft_swa_cell_size = 0
+        configurator._fused_full_entry = None
+        configurator._fused_swa_entry = None
+        configurator._swa_full_tokens_ratio = 0.8
+        with patch.dict("os.environ", {"SGLANG_DMTP_T1_RESIDUAL": "1"}):
+            configurator._dmtp_private_cell_size = _dmtp_private_cell_size(
+                self.make_kvc(), configurator._full_per_token
+            )
+        configurator._recompute_cell_size()
+        self.assertEqual(configurator._cell_size, 14336)
+
+    def test_request_cap_path_subtracts_private_state_from_full_capacity(self):
+        from sglang.srt.model_executor.pool_configurator import (
+            SWARequestCapPoolConfigurator,
+        )
+
+        configurator = SWARequestCapPoolConfigurator.__new__(
+            SWARequestCapPoolConfigurator
+        )
+        configurator._swa_cap = 16
+        configurator._swa_cell_bytes = lambda: 100
+        configurator._enable_unified_memory = False
+        configurator._full_cell_bytes = lambda: 2048
+        configurator._swa_per_token = 0
+        configurator._draft_swa_full_layers_num = 0
+        configurator._draft_cell_size = 0
+        configurator._dmtp_private_cell_size = 12288
+        configurator._make_pool_config = lambda full, swa: (full, swa)
+        available_bytes = 256 * 14336 + 16 * 100
+        self.assertEqual(
+            configurator.calculate_pool_sizes(available_bytes, page_size=16),
+            (256, 16),
+        )
+
+
 class RequestAdmissionTests(unittest.TestCase):
     @staticmethod
     def make_request():
@@ -340,6 +438,7 @@ class RequestAdmissionTests(unittest.TestCase):
             return_hidden_states=False,
             return_logprob=False,
             grammar=None,
+            custom_logit_processor=None,
             sampling_params=SimpleNamespace(
                 top_k=1,
                 min_p=0.0,
@@ -348,6 +447,10 @@ class RequestAdmissionTests(unittest.TestCase):
                 regex=None,
                 ebnf=None,
                 structural_tag=None,
+                min_new_tokens=0,
+                frequency_penalty=0.0,
+                presence_penalty=0.0,
+                repetition_penalty=1.0,
             ),
         )
 
@@ -389,6 +492,11 @@ class RequestAdmissionTests(unittest.TestCase):
             ("grammar", "structural_tag", "{}"),
             ("logit_bias", "logit_bias", {"1": 1.0}),
             ("min_p", "min_p", 0.1),
+            ("custom_logit_processor", "custom_logit_processor", "processor"),
+            ("min_new_tokens", "min_new_tokens", 1),
+            ("frequency_penalty", "frequency_penalty", 0.1),
+            ("presence_penalty", "presence_penalty", 0.1),
+            ("repetition_penalty", "repetition_penalty", 1.1),
         )
         spec = SimpleNamespace(speculative_draft_attention_backend="ascend")
         with (
@@ -400,7 +508,8 @@ class RequestAdmissionTests(unittest.TestCase):
                     request = self.make_request()
                     target = (
                         request
-                        if field in ("return_logprob", "grammar")
+                        if field
+                        in ("return_logprob", "grammar", "custom_logit_processor")
                         else request.sampling_params
                     )
                     setattr(target, field, value)
@@ -448,6 +557,7 @@ class PageRecipeTests(unittest.TestCase):
             speculative_dflash_draft_kv_ring=False,
             disable_overlap_schedule=True,
             enable_hierarchical_cache=False,
+            enable_strict_thinking=False,
         )
         with patch(
             "sglang.srt.speculative.dmtp_runtime.cuda_graph_fully_disabled",
@@ -455,6 +565,9 @@ class PageRecipeTests(unittest.TestCase):
         ):
             with get_context().override_server_args(**fields):
                 validate_recipe()
+                with scoped_config(enable_strict_thinking=True):
+                    with self.assertRaisesRegex(ValueError, "strict_thinking"):
+                        validate_recipe()
                 with scoped_config(enable_hierarchical_cache=True):
                     with self.assertRaisesRegex(ValueError, "HiCache"):
                         validate_recipe()
