@@ -621,5 +621,96 @@ class PageRecipeTests(unittest.TestCase):
                     validate_recipe()
 
 
+class TritonVerifyDispatchTests(unittest.TestCase):
+    def test_npu_target_verify_uses_generic_multistep_kernel(self):
+        from unittest.mock import patch
+
+        from sglang.srt.layers.attention.linear.kernels.gdn_triton import (
+            TritonGDNKernel,
+        )
+
+        expected = object()
+        ssm_states = object()
+        with (
+            patch(
+                "sglang.srt.layers.attention.linear.kernels.gdn_triton.is_npu",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.layers.attention.linear.kernels.gdn_triton."
+                "fused_sigmoid_gating_delta_rule_update_generic",
+                return_value=expected,
+            ) as generic,
+            patch(
+                "sglang.srt.layers.attention.linear.kernels.gdn_triton."
+                "fused_sigmoid_gating_delta_rule_update"
+            ) as decode,
+        ):
+            actual = TritonGDNKernel().target_verify(
+                A_log=object(),
+                dt_bias=object(),
+                q=object(),
+                k=object(),
+                v=object(),
+                a=object(),
+                b=object(),
+                ssm_states=ssm_states,
+                cache_indices=object(),
+                query_start_loc=object(),
+                intermediate_states_buffer=object(),
+                intermediate_state_indices=object(),
+                cache_steps=8,
+                retrieve_parent_token=None,
+            )
+        self.assertIs(actual, expected)
+        decode.assert_not_called()
+        self.assertIs(generic.call_args.kwargs["initial_state_source"], ssm_states)
+        self.assertTrue(generic.call_args.kwargs["disable_state_update"])
+        self.assertEqual(generic.call_args.kwargs["cache_steps"], 8)
+
+    def test_non_npu_target_verify_keeps_existing_kernel(self):
+        from unittest.mock import patch
+
+        from sglang.srt.layers.attention.linear.kernels.gdn_triton import (
+            TritonGDNKernel,
+        )
+
+        expected = object()
+        with (
+            patch(
+                "sglang.srt.layers.attention.linear.kernels.gdn_triton.is_npu",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.layers.attention.linear.kernels.gdn_triton."
+                "fused_sigmoid_gating_delta_rule_update_generic"
+            ) as generic,
+            patch(
+                "sglang.srt.layers.attention.linear.kernels.gdn_triton."
+                "fused_sigmoid_gating_delta_rule_update",
+                return_value=expected,
+            ) as existing,
+        ):
+            actual = TritonGDNKernel().target_verify(
+                A_log=object(),
+                dt_bias=object(),
+                q=object(),
+                k=object(),
+                v=object(),
+                a=object(),
+                b=object(),
+                ssm_states=object(),
+                cache_indices=object(),
+                query_start_loc=object(),
+                intermediate_states_buffer=object(),
+                intermediate_state_indices=object(),
+                cache_steps=8,
+                retrieve_parent_token=None,
+            )
+        self.assertIs(actual, expected)
+        generic.assert_not_called()
+        existing.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
