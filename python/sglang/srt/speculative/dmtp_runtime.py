@@ -92,6 +92,13 @@ def validate_recipe():
     capacity = cfg("max_running_requests")
     if capacity is None or not 1 <= capacity <= 32:
         raise ValueError("DMTP requires an explicit request capacity in 1..32")
+    if os.getenv("SGLANG_DFLASH_SEQUENTIAL_VERIFY", "0") == "1":
+        if backend != "ascend":
+            raise ValueError("Sequential verify is supported only on Ascend DMTP")
+        if not 1 <= capacity <= 2:
+            raise ValueError(
+                "Ascend sequential verify requires max_running_requests in 1..2"
+            )
 
 
 def validate_mtp_target(config):

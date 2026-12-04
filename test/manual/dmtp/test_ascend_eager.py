@@ -204,6 +204,83 @@ class PrefixReuseTests(unittest.TestCase):
         self.assertEqual(controller.states[1].anchor, 5)
         self.assertEqual(controller.states[1].token, 888)
 
+    def test_sequential_prefix_replay_uses_bounded_continuation_chunks(self):
+        from sglang.srt.speculative.mtp_first_controller import MTPFirstController
+
+        mapping = torch.arange(16).reshape(1, -1)
+        calls = []
+
+        class Native:
+            target_mapping = SimpleNamespace(req_to_token=mapping)
+            worker = SimpleNamespace(
+                model_runner=SimpleNamespace(
+                    req_to_token_pool=SimpleNamespace(req_to_token=mapping)
+                )
+            )
+            bridge = None
+
+            def append(
+                self,
+                tokens,
+                hidden,
+                reqs,
+                slots,
+                prefixes,
+                lengths,
+                *,
+                continuation=False,
+            ):
+                calls.append(
+                    {
+                        "tokens": tokens.tolist(),
+                        "hidden": hidden.flatten().tolist(),
+                        "reqs": reqs.tolist(),
+                        "slots": slots.tolist(),
+                        "prefixes": prefixes,
+                        "lengths": lengths,
+                        "continuation": continuation,
+                    }
+                )
+                return (tokens + 1000).reshape(-1, 1)
+
+        controller = MTPFirstController.__new__(MTPFirstController)
+        controller.native = Native()
+        controller.ascend_sequential = True
+        controller.native_replay_chunk_size = 4
+        controller.final_buffer = torch.tensor([[100], [101]])
+        controller.target_hidden_cache = (1000 + torch.arange(16)).reshape(-1, 1)
+        controller.states = {}
+        controller.request = 0
+        controller.trace_dir = None
+        controller.two_graphs = False
+        request = SimpleNamespace(get_fill_ids=lambda: [*range(8), 100, 101])
+        batch = SimpleNamespace(
+            extend_lens=[2],
+            prefix_lens=[8],
+            input_ids=torch.tensor([100, 101]),
+            out_cache_loc=torch.tensor([8, 9]),
+            req_pool_indices=torch.tensor([0]),
+            reqs=[request],
+        )
+
+        controller.prefill(batch, torch.tensor([999]), torch.zeros(2, 1))
+
+        self.assertEqual([call["prefixes"] for call in calls], [[0], [4], [8]])
+        self.assertEqual([call["lengths"] for call in calls], [[4], [4], [2]])
+        self.assertEqual(
+            [call["continuation"] for call in calls], [False, True, True]
+        )
+        self.assertEqual(
+            [token for call in calls for token in call["tokens"]],
+            [1, 2, 3, 4, 5, 6, 7, 100, 101, 999],
+        )
+        self.assertEqual(
+            [token for call in calls for token in call["hidden"]],
+            [1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 100, 101],
+        )
+        self.assertEqual(controller.states[0].hidden.item(), 1999)
+        self.assertEqual(controller.states[0].anchor, 10)
+
 
 class EagerCommitPackTests(unittest.TestCase):
     def test_ragged_acceptance_and_private_mapping(self):
@@ -360,6 +437,50 @@ class NativeKVLayoutTests(unittest.TestCase):
         )
         controller.alloc_hidden_cache()
         self.assertEqual(controller.target_hidden_cache.shape, (64, 1))
+
+    def test_token_aligned_prefix_chunks_commit_pending_anchor(self):
+        from sglang.srt.speculative.native_sglang_mtp import NativeSGLangMTP
+
+        keys = torch.arange(64).reshape(-1, 1)
+        values = keys + 1000
+        pool = SimpleNamespace(
+            start_layer=0, get_kv_buffer=lambda layer: (keys, values)
+        )
+        target_mapping = torch.arange(32).reshape(1, -1)
+        own_mapping = torch.full((1, 32), -1)
+        native = NativeSGLangMTP.__new__(NativeSGLangMTP)
+        native.worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                req_to_token_pool=SimpleNamespace(req_to_token=own_mapping),
+                token_to_kv_pool=pool,
+            )
+        )
+        native.owner = SimpleNamespace(server_args=SimpleNamespace(page_size=1))
+        native.target_mapping = SimpleNamespace(req_to_token=target_mapping)
+        native.pending_base = 32
+        native.pending_positions = {}
+        requests = torch.tensor([0])
+        locations = []
+        for prefix, width in ((0, 4), (4, 4), (8, 2)):
+            old_locations = target_mapping[0, prefix : prefix + width]
+            locations.append(
+                native._token_aligned_locations(
+                    requests,
+                    old_locations,
+                    [prefix],
+                    [width],
+                    continuation=prefix > 0,
+                )
+            )
+
+        self.assertEqual(
+            [location.tolist() for location in locations],
+            [[1, 2, 3, 32], [5, 6, 7, 32], [9, 32]],
+        )
+        self.assertEqual(own_mapping[0, :10].tolist(), [*range(1, 10), 32])
+        self.assertEqual(native.pending_positions, {0: 10})
+        self.assertEqual(keys[[4, 8], 0].tolist(), [32, 32])
+        self.assertEqual(values[[4, 8], 0].tolist(), [1032, 1032])
 
     def test_gathered_write_preserves_physical_window_locations(self):
         values = torch.zeros(16, 1, 1)
@@ -695,6 +816,46 @@ class PageRecipeTests(unittest.TestCase):
                     validate_recipe()
 
 
+class SequentialRecipeTests(unittest.TestCase):
+    def test_sequential_verify_is_scoped_to_ascend_b1_b2(self):
+        from unittest.mock import patch
+
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.speculative.dmtp_runtime import scoped_config, validate_recipe
+
+        fields = dict(
+            page_size=16,
+            quantization=None,
+            speculative_num_draft_tokens=8,
+            speculative_draft_attention_backend="ascend",
+            max_running_requests=2,
+            enable_lora=False,
+            enable_two_batch_overlap=False,
+            enable_unified_memory=False,
+            speculative_dflash_draft_kv_ring=False,
+            disable_overlap_schedule=True,
+            enable_hierarchical_cache=False,
+            enable_strict_thinking=False,
+        )
+        with (
+            patch(
+                "sglang.srt.speculative.dmtp_runtime.cuda_graph_fully_disabled",
+                return_value=True,
+            ),
+            patch.dict("os.environ", {"SGLANG_DFLASH_SEQUENTIAL_VERIFY": "1"}),
+            get_context().override_server_args(**fields),
+        ):
+            validate_recipe()
+            with scoped_config(max_running_requests=3):
+                with self.assertRaisesRegex(ValueError, "1..2"):
+                    validate_recipe()
+            with scoped_config(
+                speculative_draft_attention_backend="fa3", page_size=1
+            ):
+                with self.assertRaisesRegex(ValueError, "Ascend"):
+                    validate_recipe()
+
+
 class TritonVerifyDispatchTests(unittest.TestCase):
     def test_npu_target_verify_uses_generic_multistep_kernel(self):
         from unittest.mock import patch
@@ -835,6 +996,7 @@ class SequentialVerifyTests(unittest.TestCase):
 
     def test_sequential_verify_preserves_normalized_dmtp_hidden(self):
         from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+        from sglang.srt.speculative.mtp_first_controller import MTPFirstController
 
         cache = SimpleNamespace(
             temporal=torch.zeros(1, 1, 2, 2),
@@ -853,6 +1015,8 @@ class SequentialVerifyTests(unittest.TestCase):
             ),
         )
         calls = []
+        controller = MTPFirstController.__new__(MTPFirstController)
+        controller.final_buffer = torch.full((16, 1), -1.0)
 
         def forward(batch, forward_batch, is_verify):
             calls.append(forward_batch)
@@ -860,6 +1024,8 @@ class SequentialVerifyTests(unittest.TestCase):
             cache.temporal.add_(1)
             cache.conv[0][:, :, :2] = cache.conv[0][:, :, 1:3].clone()
             cache.conv[0][:, :, 2] = slot + 1
+            controller._capture_final(None, None, torch.tensor([[float(slot)]]))
+            self.assertEqual(controller.target_hidden(1).item(), slot)
             return SimpleNamespace(
                 logits_output=SimpleNamespace(
                     next_token_logits=torch.tensor([[float(slot)]]),
@@ -869,10 +1035,6 @@ class SequentialVerifyTests(unittest.TestCase):
                 can_run_cuda_graph=False,
             )
 
-        controller = SimpleNamespace(final_buffer=torch.full((16, 1), -1.0))
-        controller.target_hidden = lambda count: torch.tensor(
-            [[float(len(calls) - 1)]]
-        )
         worker = DFlashWorkerV2.__new__(DFlashWorkerV2)
         worker.block_size = 8
         worker._dmtp_controller = controller
@@ -895,9 +1057,11 @@ class SequentialVerifyTests(unittest.TestCase):
         worker._forward_sequential_verify(
             verify_batch, SimpleNamespace(mamba_track_indices=None)
         )
-        self.assertEqual(
-            controller.final_buffer.flatten().tolist(), [*range(8), *([-1.0] * 8)]
+        expected = torch.arange(8, dtype=torch.float32).reshape(1, 8, 1)
+        torch.testing.assert_close(
+            controller.final_buffer.view(2, 8, 1)[:1], expected
         )
+        torch.testing.assert_close(controller.target_hidden(8).view(1, 8, 1), expected)
 
     def test_b1_slots_decode_with_correct_metadata_and_ssm_snapshots(self):
         from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
@@ -980,7 +1144,9 @@ class SequentialVerifyTests(unittest.TestCase):
         )
 
     def test_b2_slots_decode_with_request_major_metadata_and_state_snapshots(self):
+        from sglang.srt.mem_cache.memory_pool import KVWriteLoc
         from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+        from sglang.srt.speculative.mtp_first_controller import MTPFirstController
 
         cache = SimpleNamespace(
             temporal=torch.zeros(1, 2, 2, 2),
@@ -999,6 +1165,8 @@ class SequentialVerifyTests(unittest.TestCase):
             ),
         )
         calls = []
+        controller = MTPFirstController.__new__(MTPFirstController)
+        controller.final_buffer = torch.full((16, 1), -1.0)
 
         def forward(batch, forward_batch, is_verify):
             calls.append(forward_batch)
@@ -1008,6 +1176,9 @@ class SequentialVerifyTests(unittest.TestCase):
             cache.conv[0][0, :, 2] = torch.tensor(
                 [slot + 1, slot + 11], dtype=torch.float32
             ).unsqueeze(1)
+            KVWriteLoc.for_batch(forward_batch)
+            normalized = torch.tensor([[float(slot)], [float(slot + 10)]])
+            controller._capture_final(None, None, normalized)
             return SimpleNamespace(
                 logits_output=SimpleNamespace(
                     next_token_logits=torch.tensor(
@@ -1023,6 +1194,7 @@ class SequentialVerifyTests(unittest.TestCase):
 
         worker = DFlashWorkerV2.__new__(DFlashWorkerV2)
         worker.block_size = 8
+        worker._dmtp_controller = controller
         worker._target_worker = SimpleNamespace(
             model_runner=SimpleNamespace(attn_backend=backend),
             forward_batch_generation=forward,
@@ -1032,6 +1204,7 @@ class SequentialVerifyTests(unittest.TestCase):
             req_pool_indices=torch.tensor([0, 1]),
             seq_lens=torch.tensor([50, 70]),
             out_cache_loc=torch.arange(1000, 1016),
+            out_cache_loc_is_physical=True,
             positions=torch.cat((torch.arange(50, 58), torch.arange(70, 78))),
             mrope_positions=torch.arange(48).reshape(3, 16),
             seq_lens_cpu=torch.tensor([58, 78]),
@@ -1056,14 +1229,18 @@ class SequentialVerifyTests(unittest.TestCase):
         for slot, call in enumerate(calls):
             self.assertEqual(call.batch_size, 2)
             self.assertEqual(call.input_ids.tolist(), [100 + slot, 108 + slot])
+            self.assertTrue(call.input_ids.is_contiguous())
             self.assertEqual(call.seq_lens.tolist(), [51 + slot, 71 + slot])
             self.assertEqual(call.seq_lens_cpu.tolist(), [51 + slot, 71 + slot])
             self.assertEqual(
                 call.out_cache_loc.tolist(), [1000 + slot, 1008 + slot]
             )
+            self.assertTrue(call.out_cache_loc.is_contiguous())
             self.assertEqual(call.positions.tolist(), [50 + slot, 70 + slot])
+            self.assertTrue(call.positions.is_contiguous())
             self.assertEqual(call.mrope_positions.shape, (3, 2))
             self.assertEqual(call.mrope_positions[0].tolist(), [slot, slot + 8])
+            self.assertTrue(call.mrope_positions.is_contiguous())
             self.assertIsNone(call.spec_info)
             self.assertEqual(call.global_num_token_non_padded_cpu, 2)
             self.assertIsNone(call.original_global_num_tokens_cpu)
@@ -1076,6 +1253,10 @@ class SequentialVerifyTests(unittest.TestCase):
                     cache.conv[0][0, request, 2 + slot, 0].item(),
                     slot + 1 + request * 10,
                 )
+        expected = torch.tensor(
+            [[*range(8)], [*range(10, 18)]], dtype=torch.float32
+        ).unsqueeze(-1)
+        torch.testing.assert_close(controller.target_hidden(16).view(2, 8, 1), expected)
         self.assertEqual(
             cache.conv[0][0, :, :, 0].tolist(),
             [

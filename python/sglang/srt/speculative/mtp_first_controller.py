@@ -69,6 +69,11 @@ class MTPFirstController:
             raise ValueError("MTP-first must not use mock acceptance")
         self.draft_slots = 8
         self.worker = worker
+        self.ascend_sequential = (
+            args.speculative_draft_attention_backend == "ascend"
+            and os.getenv("SGLANG_DFLASH_SEQUENTIAL_VERIFY", "0") == "1"
+        )
+        self.native_replay_chunk_size = 256
         self.opt_sync = os.getenv("SGLANG_MTP_PREFIX_OPT_SYNC", "1") == "1"
         self.fused_mask = os.getenv("SGLANG_MTP_PREFIX_FUSED_MASK", "1") == "1"
         self.fused_append = os.getenv("SGLANG_MTP_PREFIX_FUSED_APPEND", "1") == "1"
@@ -247,6 +252,29 @@ class MTPFirstController:
             for i in range(batch.req_pool_indices.numel())
         ]
 
+    def _append_prefix_replay_chunks(
+        self, tokens, hidden_rows, req_indices, slots, native_lengths
+    ):
+        outputs = []
+        row_start = 0
+        for index, length in enumerate(native_lengths):
+            for prefix in range(0, length, self.native_replay_chunk_size):
+                width = min(self.native_replay_chunk_size, length - prefix)
+                row_end = row_start + width
+                outputs.append(
+                    self.native.append(
+                        tokens[row_start:row_end],
+                        hidden_rows[row_start:row_end],
+                        req_indices[index : index + 1],
+                        slots[row_start:row_end],
+                        [prefix],
+                        [width],
+                        continuation=prefix > 0,
+                    )
+                )
+                row_start = row_end
+        return torch.cat(outputs)
+
     @torch.no_grad()
     def prefill(self, batch, anchor, features):
         lengths = [int(x) for x in batch.extend_lens]
@@ -312,14 +340,23 @@ class MTPFirstController:
                 native_prefixes.append(0)
                 native_lengths.append(n)
             start += n
-        hidden = self.native.append(
-            torch.cat(tokens),
-            torch.cat(hidden_rows),
-            batch.req_pool_indices,
-            torch.cat(slots),
-            native_prefixes,
-            native_lengths,
-        )
+        if getattr(self, "ascend_sequential", False) and any(prefixes):
+            hidden = self._append_prefix_replay_chunks(
+                torch.cat(tokens),
+                torch.cat(hidden_rows),
+                batch.req_pool_indices,
+                torch.cat(slots),
+                native_lengths,
+            )
+        else:
+            hidden = self.native.append(
+                torch.cat(tokens),
+                torch.cat(hidden_rows),
+                batch.req_pool_indices,
+                torch.cat(slots),
+                native_prefixes,
+                native_lengths,
+            )
         start, native_start = 0, 0
         for i, (req, n) in enumerate(zip(batch.req_pool_indices.tolist(), lengths)):
             self.request += 1

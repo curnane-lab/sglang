@@ -2418,26 +2418,38 @@ class DFlashWorkerV2(BaseSpecWorker):
         conv_steps = []
         target_out = None
         dmtp = getattr(self, "_dmtp_controller", None)
+        normalized_hidden = (
+            torch.empty(
+                (bs, block_size, dmtp.final_buffer.shape[1]),
+                dtype=dmtp.final_buffer.dtype,
+                device=dmtp.final_buffer.device,
+            )
+            if dmtp is not None
+            else None
+        )
         for slot in range(block_size):
             forward_batch = copy(verify_forward_batch)
             forward_batch.forward_mode = ForwardMode.DECODE
             forward_batch.batch_size = bs
-            forward_batch.input_ids = verify_forward_batch.input_ids.reshape(
-                bs, block_size
-            )[:, slot]
+            forward_batch.input_ids = (
+                verify_forward_batch.input_ids.reshape(bs, block_size)[:, slot]
+                .contiguous()
+            )
             forward_batch.req_pool_indices = verify_forward_batch.req_pool_indices[:bs]
             forward_batch.seq_lens = verify_forward_batch.seq_lens[:bs] + slot + 1
             forward_batch.seq_lens_sum = int(forward_batch.seq_lens.sum().item())
-            forward_batch.out_cache_loc = verify_forward_batch.out_cache_loc.reshape(
-                bs, block_size
-            )[:, slot]
-            forward_batch.positions = verify_forward_batch.positions.reshape(
-                bs, block_size
-            )[:, slot]
+            forward_batch.out_cache_loc = (
+                verify_forward_batch.out_cache_loc.reshape(bs, block_size)[:, slot]
+                .contiguous()
+            )
+            forward_batch.positions = (
+                verify_forward_batch.positions.reshape(bs, block_size)[:, slot]
+                .contiguous()
+            )
             if forward_batch.mrope_positions is not None:
                 forward_batch.mrope_positions = verify_forward_batch.mrope_positions[
                     :, slot::block_size
-                ]
+                ].contiguous()
             forward_batch.seq_lens_cpu = verify_forward_batch.seq_lens_cpu[:bs] + (
                 slot + 1 - block_size
             )
@@ -2450,9 +2462,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 is_verify=False,
             )
             if dmtp is not None:
-                dmtp.final_buffer[: bs * block_size].view(bs, block_size, -1)[
-                    :, slot
-                ].copy_(dmtp.target_hidden(bs))
+                normalized_hidden[:, slot].copy_(dmtp.target_hidden(bs))
             logits.append(target_out.logits_output.next_token_logits[:bs])
             hidden.append(target_out.logits_output.hidden_states[:bs])
             token_ids.append(target_out.next_token_ids[:bs])
@@ -2460,6 +2470,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 mamba_caches.temporal[:, working]
             )
             conv_steps.append(mamba_caches.conv[0][:, working, :3, :].clone())
+        if dmtp is not None:
+            dmtp.final_buffer[: bs * block_size].view(bs, block_size, -1).copy_(
+                normalized_hidden
+            )
         current_conv = initial_conv.clone()
         current_conv[:, :, :2] = initial_conv[:, :, -2:]
         for layer in range(current_conv.shape[0]):
