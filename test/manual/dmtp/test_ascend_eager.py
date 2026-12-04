@@ -131,6 +131,80 @@ class AscendAnchorTests(unittest.TestCase):
         self.assertIsNone(controller.mask(object()))
 
 
+class PrefixReuseTests(unittest.TestCase):
+    def test_prefix_reuse_rebuilds_native_private_state(self):
+        from sglang.srt.speculative.mtp_first_controller import MTPFirstController
+
+        mapping = torch.tensor(
+            [[10, 11, 12, 13, 14, 15, 16, 17], [20, 21, 22, 23, 24, 25, 26, 27]]
+        )
+        captured = {}
+
+        class Native:
+            target_mapping = SimpleNamespace(req_to_token=mapping)
+            worker = SimpleNamespace(
+                model_runner=SimpleNamespace(
+                    req_to_token_pool=SimpleNamespace(req_to_token=mapping)
+                )
+            )
+            bridge = SimpleNamespace(seed=lambda *args: None)
+
+            def append(self, tokens, hidden, reqs, slots, prefixes, lengths):
+                captured.update(
+                    tokens=tokens.tolist(),
+                    hidden=hidden.flatten().tolist(),
+                    slots=slots.tolist(),
+                    prefixes=prefixes,
+                    lengths=lengths,
+                )
+                return torch.arange(500, 500 + tokens.numel()).reshape(-1, 1)
+
+        controller = MTPFirstController.__new__(MTPFirstController)
+        controller.native = Native()
+        controller.final_buffer = torch.tensor([[100], [101], [102], [103], [104]])
+        controller.target_hidden_cache = (1000 + torch.arange(32)).reshape(-1, 1)
+        controller.states = {}
+        controller.request = 0
+        controller.trace_dir = None
+        controller.two_graphs = False
+
+        def request(origin_input_ids, output_ids):
+            return SimpleNamespace(
+                origin_input_ids=origin_input_ids,
+                get_fill_ids=lambda: origin_input_ids + output_ids,
+            )
+
+        batch = SimpleNamespace(
+            extend_lens=[2, 3],
+            prefix_lens=[4, 2],
+            input_ids=torch.tensor([101, 102, 201, 202, 203]),
+            out_cache_loc=torch.tensor([14, 15, 22, 23, 24]),
+            req_pool_indices=torch.tensor([0, 1]),
+            reqs=[
+                request([10, 11], [12, 13, 101, 102]),
+                request([20, 21, 201, 202, 203], []),
+            ],
+        )
+        controller.prefill(batch, torch.tensor([999, 888]), torch.zeros(5, 1))
+
+        self.assertEqual(
+            captured["tokens"], [11, 12, 13, 101, 102, 999, 21, 201, 202, 203, 888]
+        )
+        self.assertEqual(
+            captured["hidden"],
+            [1010, 1011, 1012, 1013, 100, 101, 1020, 1021, 102, 103, 104],
+        )
+        self.assertEqual(
+            captured["slots"], [10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24]
+        )
+        self.assertEqual(captured["prefixes"], [0, 0])
+        self.assertEqual(captured["lengths"], [6, 5])
+        self.assertEqual(controller.states[0].anchor, 6)
+        self.assertEqual(controller.states[0].token, 999)
+        self.assertEqual(controller.states[1].anchor, 5)
+        self.assertEqual(controller.states[1].token, 888)
+
+
 class EagerCommitPackTests(unittest.TestCase):
     def test_ragged_acceptance_and_private_mapping(self):
         candidates = torch.arange(16).reshape(2, 8)
@@ -710,6 +784,380 @@ class TritonVerifyDispatchTests(unittest.TestCase):
         self.assertIs(actual, expected)
         generic.assert_not_called()
         existing.assert_called_once()
+
+
+class SequentialVerifyTests(unittest.TestCase):
+    def test_commit_uses_normalized_hidden_not_aux_features(self):
+        from sglang.srt.speculative.native_mtp_bridge import NativeMTPBridge
+
+        captured = {}
+        normalized = torch.arange(100, 116).reshape(16, 1)
+
+        def target_hidden(count):
+            captured["count"] = count
+            return normalized[:count]
+
+        def fallback(candidates, bonus, hidden, locations, counts):
+            captured["hidden"] = hidden
+            captured["locations"] = locations
+            return torch.tensor([[900], [901]])
+
+        bridge = NativeMTPBridge.__new__(NativeMTPBridge)
+        bridge.controller = SimpleNamespace(
+            two_graphs=False,
+            req_indices=torch.tensor([2, 4]),
+            graph_used={},
+            target_hidden=target_hidden,
+            final_hidden=object(),
+        )
+        bridge.owner = SimpleNamespace(
+            _draft_seq_lens_cpu_buf=torch.tensor([11, 21])
+        )
+        bridge.prefix = torch.tensor([10, 20])
+        bridge.can_graph = lambda bs, hint: False
+        bridge._fallback = fallback
+        bridge.seed = lambda *args: None
+        aux_features = torch.arange(160).reshape(2, 8, 10)
+        locations = torch.arange(16).reshape(2, 8)
+
+        bridge.commit(
+            torch.arange(16).reshape(2, 8),
+            torch.tensor([0, 2]),
+            torch.tensor([100, 101]),
+            aux_features,
+            torch.tensor([11, 23]),
+            locations,
+        )
+
+        self.assertEqual(captured["count"], 16)
+        torch.testing.assert_close(captured["hidden"], normalized.view(2, 8, 1))
+        self.assertIs(captured["locations"], locations)
+
+    def test_sequential_verify_preserves_normalized_dmtp_hidden(self):
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        cache = SimpleNamespace(
+            temporal=torch.zeros(1, 1, 2, 2),
+            intermediate_ssm=torch.zeros(1, 1, 8, 2, 2),
+            conv=[torch.arange(30, dtype=torch.float32).reshape(1, 1, 10, 3)],
+        )
+        backend = SimpleNamespace(
+            init_forward_metadata=lambda forward_batch: None,
+            forward_state_slots=lambda count, track: SimpleNamespace(
+                working=torch.tensor([0])
+            ),
+            linear_attn_backend=SimpleNamespace(
+                state_pool=SimpleNamespace(
+                    get_speculative_mamba2_params_all_layers=lambda: cache
+                )
+            ),
+        )
+        calls = []
+
+        def forward(batch, forward_batch, is_verify):
+            calls.append(forward_batch)
+            slot = len(calls) - 1
+            cache.temporal.add_(1)
+            cache.conv[0][:, :, :2] = cache.conv[0][:, :, 1:3].clone()
+            cache.conv[0][:, :, 2] = slot + 1
+            return SimpleNamespace(
+                logits_output=SimpleNamespace(
+                    next_token_logits=torch.tensor([[float(slot)]]),
+                    hidden_states=torch.tensor([[float(slot + 10)]]),
+                ),
+                next_token_ids=torch.tensor([slot]),
+                can_run_cuda_graph=False,
+            )
+
+        controller = SimpleNamespace(final_buffer=torch.full((16, 1), -1.0))
+        controller.target_hidden = lambda count: torch.tensor(
+            [[float(len(calls) - 1)]]
+        )
+        worker = DFlashWorkerV2.__new__(DFlashWorkerV2)
+        worker.block_size = 8
+        worker._dmtp_controller = controller
+        worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(attn_backend=backend),
+            forward_batch_generation=forward,
+        )
+        verify_batch = SimpleNamespace(
+            input_ids=torch.arange(100, 108),
+            req_pool_indices=torch.tensor([0]),
+            seq_lens=torch.tensor([50]),
+            out_cache_loc=torch.arange(1000, 1008),
+            positions=torch.arange(50, 58),
+            mrope_positions=torch.arange(24).reshape(3, 8),
+            seq_lens_cpu=torch.tensor([58]),
+            spec_info=object(),
+            global_num_token_non_padded_cpu=8,
+            original_global_num_tokens_cpu=8,
+        )
+        worker._forward_sequential_verify(
+            verify_batch, SimpleNamespace(mamba_track_indices=None)
+        )
+        self.assertEqual(
+            controller.final_buffer.flatten().tolist(), [*range(8), *([-1.0] * 8)]
+        )
+
+    def test_b1_slots_decode_with_correct_metadata_and_ssm_snapshots(self):
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        cache = SimpleNamespace(
+            temporal=torch.zeros(1, 1, 2, 2),
+            intermediate_ssm=torch.zeros(1, 1, 8, 2, 2),
+            conv=[torch.arange(30, dtype=torch.float32).reshape(1, 1, 10, 3)],
+        )
+        backend = SimpleNamespace(
+            init_forward_metadata=lambda forward_batch: None,
+            forward_state_slots=lambda count, track: SimpleNamespace(
+                working=torch.tensor([0])
+            ),
+            linear_attn_backend=SimpleNamespace(
+                state_pool=SimpleNamespace(
+                    get_speculative_mamba2_params_all_layers=lambda: cache
+                )
+            ),
+        )
+        calls = []
+
+        def forward(batch, forward_batch, is_verify):
+            calls.append(forward_batch)
+            slot = len(calls) - 1
+            cache.temporal.add_(1)
+            cache.conv[0][:, :, :2] = cache.conv[0][:, :, 1:3].clone()
+            cache.conv[0][:, :, 2] = slot + 1
+            return SimpleNamespace(
+                logits_output=SimpleNamespace(
+                    next_token_logits=torch.tensor([[float(slot)]]),
+                    hidden_states=torch.tensor([[float(slot + 10)]]),
+                ),
+                next_token_ids=torch.tensor([slot]),
+                can_run_cuda_graph=False,
+            )
+
+        worker = DFlashWorkerV2.__new__(DFlashWorkerV2)
+        worker.block_size = 8
+        worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(attn_backend=backend),
+            forward_batch_generation=forward,
+        )
+        verify_batch = SimpleNamespace(
+            input_ids=torch.arange(100, 108),
+            req_pool_indices=torch.tensor([0]),
+            seq_lens=torch.tensor([50]),
+            out_cache_loc=torch.arange(1000, 1008),
+            positions=torch.arange(50, 58),
+            mrope_positions=torch.arange(24).reshape(3, 8),
+            seq_lens_cpu=torch.tensor([58]),
+            spec_info=object(),
+            global_num_token_non_padded_cpu=8,
+            original_global_num_tokens_cpu=8,
+        )
+        target_out, (_, _, initial_ssm) = worker._forward_sequential_verify(
+            verify_batch, SimpleNamespace(mamba_track_indices=None)
+        )
+        self.assertEqual(target_out.logits_output.next_token_logits.shape, (8, 1))
+        self.assertEqual(target_out.logits_output.hidden_states.shape, (8, 1))
+        self.assertEqual(target_out.next_token_ids.tolist(), list(range(8)))
+        self.assertEqual(initial_ssm.sum().item(), 0)
+        for slot, call in enumerate(calls):
+            self.assertEqual(call.input_ids.item(), 100 + slot)
+            self.assertEqual(call.seq_lens.item(), 51 + slot)
+            self.assertEqual(call.seq_lens_cpu.item(), 51 + slot)
+            self.assertEqual(call.out_cache_loc.item(), 1000 + slot)
+            self.assertEqual(call.positions.item(), 50 + slot)
+            self.assertEqual(call.mrope_positions.shape, (3, 1))
+            self.assertEqual(call.mrope_positions[0, 0].item(), slot)
+            self.assertIsNone(call.spec_info)
+            self.assertEqual(call.global_num_token_non_padded_cpu, 1)
+            self.assertIsNone(call.original_global_num_tokens_cpu)
+            self.assertEqual(
+                cache.intermediate_ssm[0, 0, slot, 0, 0].item(), slot + 1
+            )
+            self.assertEqual(cache.conv[0][0, 0, 2 + slot, 0].item(), slot + 1)
+        self.assertEqual(
+            cache.conv[0][0, 0, :, 0].tolist(), [24, 27, 1, 2, 3, 4, 5, 6, 7, 8]
+        )
+
+    def test_b2_slots_decode_with_request_major_metadata_and_state_snapshots(self):
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        cache = SimpleNamespace(
+            temporal=torch.zeros(1, 2, 2, 2),
+            intermediate_ssm=torch.zeros(1, 2, 8, 2, 2),
+            conv=[torch.arange(60, dtype=torch.float32).reshape(1, 2, 10, 3)],
+        )
+        backend = SimpleNamespace(
+            init_forward_metadata=lambda forward_batch: None,
+            forward_state_slots=lambda count, track: SimpleNamespace(
+                working=torch.tensor([0, 1])
+            ),
+            linear_attn_backend=SimpleNamespace(
+                state_pool=SimpleNamespace(
+                    get_speculative_mamba2_params_all_layers=lambda: cache
+                )
+            ),
+        )
+        calls = []
+
+        def forward(batch, forward_batch, is_verify):
+            calls.append(forward_batch)
+            slot = len(calls) - 1
+            cache.temporal.add_(1)
+            cache.conv[0][:, :, :2] = cache.conv[0][:, :, 1:3].clone()
+            cache.conv[0][0, :, 2] = torch.tensor(
+                [slot + 1, slot + 11], dtype=torch.float32
+            ).unsqueeze(1)
+            return SimpleNamespace(
+                logits_output=SimpleNamespace(
+                    next_token_logits=torch.tensor(
+                        [[float(slot)], [float(slot + 10)]]
+                    ),
+                    hidden_states=torch.tensor(
+                        [[float(slot + 10)], [float(slot + 20)]]
+                    ),
+                ),
+                next_token_ids=torch.tensor([slot, slot + 10]),
+                can_run_cuda_graph=False,
+            )
+
+        worker = DFlashWorkerV2.__new__(DFlashWorkerV2)
+        worker.block_size = 8
+        worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(attn_backend=backend),
+            forward_batch_generation=forward,
+        )
+        verify_batch = SimpleNamespace(
+            input_ids=torch.arange(100, 116),
+            req_pool_indices=torch.tensor([0, 1]),
+            seq_lens=torch.tensor([50, 70]),
+            out_cache_loc=torch.arange(1000, 1016),
+            positions=torch.cat((torch.arange(50, 58), torch.arange(70, 78))),
+            mrope_positions=torch.arange(48).reshape(3, 16),
+            seq_lens_cpu=torch.tensor([58, 78]),
+            spec_info=object(),
+            global_num_token_non_padded_cpu=16,
+            original_global_num_tokens_cpu=16,
+        )
+        target_out, (_, _, initial_ssm) = worker._forward_sequential_verify(
+            verify_batch, SimpleNamespace(mamba_track_indices=None)
+        )
+        self.assertEqual(target_out.logits_output.next_token_logits.shape, (16, 1))
+        self.assertEqual(target_out.logits_output.hidden_states.shape, (16, 1))
+        self.assertEqual(
+            target_out.logits_output.next_token_logits[:, 0].tolist(),
+            [float(value) for value in (*range(8), *range(10, 18))],
+        )
+        self.assertEqual(
+            target_out.next_token_ids.tolist(),
+            [*range(8), *range(10, 18)],
+        )
+        self.assertEqual(initial_ssm.sum().item(), 0)
+        for slot, call in enumerate(calls):
+            self.assertEqual(call.batch_size, 2)
+            self.assertEqual(call.input_ids.tolist(), [100 + slot, 108 + slot])
+            self.assertEqual(call.seq_lens.tolist(), [51 + slot, 71 + slot])
+            self.assertEqual(call.seq_lens_cpu.tolist(), [51 + slot, 71 + slot])
+            self.assertEqual(
+                call.out_cache_loc.tolist(), [1000 + slot, 1008 + slot]
+            )
+            self.assertEqual(call.positions.tolist(), [50 + slot, 70 + slot])
+            self.assertEqual(call.mrope_positions.shape, (3, 2))
+            self.assertEqual(call.mrope_positions[0].tolist(), [slot, slot + 8])
+            self.assertIsNone(call.spec_info)
+            self.assertEqual(call.global_num_token_non_padded_cpu, 2)
+            self.assertIsNone(call.original_global_num_tokens_cpu)
+            for request in range(2):
+                self.assertEqual(
+                    cache.intermediate_ssm[0, request, slot, 0, 0].item(),
+                    slot + 1,
+                )
+                self.assertEqual(
+                    cache.conv[0][0, request, 2 + slot, 0].item(),
+                    slot + 1 + request * 10,
+                )
+        self.assertEqual(
+            cache.conv[0][0, :, :, 0].tolist(),
+            [
+                [24, 27, 1, 2, 3, 4, 5, 6, 7, 8],
+                [54, 57, 11, 12, 13, 14, 15, 16, 17, 18],
+            ],
+        )
+
+    def test_b2_to_b1_refreshes_slots_before_taking_state_snapshots(self):
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        cache = SimpleNamespace(
+            temporal=torch.tensor([10.0, 20.0, 40.0]).reshape(1, 3, 1, 1),
+            intermediate_ssm=torch.zeros(1, 1, 8, 1, 1),
+            conv=[torch.arange(30, dtype=torch.float32).reshape(1, 3, 10, 1)],
+        )
+        backend = SimpleNamespace(current_working=torch.tensor([0, 1]))
+        backend.linear_attn_backend = SimpleNamespace(
+            state_pool=SimpleNamespace(
+                get_speculative_mamba2_params_all_layers=lambda: cache
+            )
+        )
+
+        def init_forward_metadata(forward_batch):
+            self.assertEqual(forward_batch.req_pool_indices.tolist(), [4])
+            backend.current_working = torch.tensor([2])
+
+        backend.init_forward_metadata = init_forward_metadata
+        backend.forward_state_slots = lambda count, track: SimpleNamespace(
+            working=backend.current_working
+        )
+        calls = []
+
+        def forward(batch, forward_batch, is_verify):
+            backend.init_forward_metadata(forward_batch)
+            calls.append(forward_batch)
+            slot = len(calls) - 1
+            working = backend.current_working
+            cache.temporal[:, working] += 1
+            cache.conv[0][:, working, :2] = cache.conv[0][
+                :, working, 1:3
+            ].clone()
+            cache.conv[0][:, working, 2] = slot + 1
+            return SimpleNamespace(
+                logits_output=SimpleNamespace(
+                    next_token_logits=torch.tensor([[float(slot)]]),
+                    hidden_states=torch.tensor([[float(slot + 10)]]),
+                ),
+                next_token_ids=torch.tensor([slot]),
+                can_run_cuda_graph=False,
+            )
+
+        worker = DFlashWorkerV2.__new__(DFlashWorkerV2)
+        worker.block_size = 8
+        worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(attn_backend=backend),
+            forward_batch_generation=forward,
+        )
+        verify_batch = SimpleNamespace(
+            input_ids=torch.arange(100, 108),
+            req_pool_indices=torch.tensor([4]),
+            seq_lens=torch.tensor([50]),
+            out_cache_loc=torch.arange(1000, 1008),
+            positions=torch.arange(50, 58),
+            mrope_positions=torch.arange(24).reshape(3, 8),
+            seq_lens_cpu=torch.tensor([58]),
+            spec_info=object(),
+            global_num_token_non_padded_cpu=8,
+            original_global_num_tokens_cpu=8,
+        )
+        _, (_, _, initial_ssm) = worker._forward_sequential_verify(
+            verify_batch, SimpleNamespace(mamba_track_indices=None)
+        )
+        self.assertEqual(initial_ssm.item(), 40.0)
+        self.assertEqual(
+            cache.intermediate_ssm[0, 0, :, 0, 0].tolist(),
+            [float(value) for value in range(41, 49)],
+        )
+        self.assertEqual(
+            cache.conv[0][0, 2, :, 0].tolist(),
+            [28, 29, 1, 2, 3, 4, 5, 6, 7, 8],
+        )
 
 
 if __name__ == "__main__":

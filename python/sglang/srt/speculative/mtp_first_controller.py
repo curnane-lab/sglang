@@ -278,18 +278,29 @@ class MTPFirstController:
                     "target_mapping",
                     self.native.worker.model_runner.req_to_token_pool,
                 ).req_to_token
-                boundary_slot = mapping[req, prefix - 1 : prefix].long()
+                prefix_slots = mapping[req, :prefix].long()
+                prefix_tokens = torch.tensor(
+                    batch.reqs[i].get_fill_ids()[1:prefix],
+                    dtype=batch.input_ids.dtype,
+                    device=batch.input_ids.device,
+                )
                 tokens.append(
-                    torch.cat((batch.input_ids[start : start + n], anchors[i : i + 1]))
+                    torch.cat(
+                        (
+                            prefix_tokens,
+                            batch.input_ids[start : start + n],
+                            anchors[i : i + 1],
+                        )
+                    )
                 )
                 hidden_rows.append(
-                    torch.cat((cache[boundary_slot], final[start : start + n]))
+                    torch.cat((cache[prefix_slots], final[start : start + n]))
                 )
                 slots.append(
-                    torch.cat((boundary_slot, batch.out_cache_loc[start : start + n]))
+                    torch.cat((prefix_slots, batch.out_cache_loc[start : start + n]))
                 )
-                native_prefixes.append(prefix - 1)
-                native_lengths.append(n + 1)
+                native_prefixes.append(0)
+                native_lengths.append(prefix + n)
             else:
                 tokens.append(
                     torch.cat(
