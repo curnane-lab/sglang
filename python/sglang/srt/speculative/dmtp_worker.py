@@ -235,42 +235,58 @@ class DMTPWorkerV2(DFlashWorkerV2):
     def _graph_experiment_mode(self):
         path = os.getenv("DMTP_GRAPH_CONTROL_FILE")
         mode = Path(path).read_text().strip() if path else "on"
-        if mode not in ("on", "off"):
+        if mode not in ("on", "off", "target", "draft"):
             raise ValueError(f"Unknown DMTP graph experiment mode: {mode}")
         return mode
 
     def _install_graph_experiment(self):
-        if (
-            os.getenv("SGLANG_DMTP_ASCEND_TARGET_GRAPH", "0") != "1"
-            or getattr(self, "_graph_experiment_installed", False)
-        ):
-            return
-        runner = self.target_worker.model_runner.decode_cuda_graph_runner
-        if runner is None:
+        if getattr(self, "_graph_experiment_installed", False):
             return
         self._graph_experiment_installed = True
-        original_can_run = runner.can_run_graph
+        for part in ("target", "draft"):
+            if os.getenv(f"SGLANG_DMTP_ASCEND_{part.upper()}_GRAPH", "0") != "1":
+                continue
+            model_runner = (
+                self.target_worker.model_runner
+                if part == "target"
+                else self.draft_model_runner
+            )
+            runner = model_runner.decode_cuda_graph_runner
+            if runner is None:
+                continue
+            original_can_run = runner.can_run_graph
+            enabled_modes = ("on", part)
 
-        def controlled_can_run(*args, **kwargs):
-            if self._graph_experiment_mode() == "off":
-                return False
-            return original_can_run(*args, **kwargs)
+            def controlled_can_run(
+                *args, _original=original_can_run, _modes=enabled_modes, **kwargs
+            ):
+                if self._graph_experiment_mode() not in _modes:
+                    return False
+                return _original(*args, **kwargs)
 
-        runner.can_run_graph = controlled_can_run
-        original_replay = runner.backend.replay
-        self._target_replay_counts = {}
+            runner.can_run_graph = controlled_can_run
+            original_replay = runner.backend.replay
+            replay_counts = {}
+            setattr(self, f"_{part}_replay_counts", replay_counts)
+            marker = f"DMTP_{part.upper()}_GRAPH_REPLAY"
 
-        def audited_replay(*args, **kwargs):
-            mode = self._graph_experiment_mode()
-            bs = getattr(args[1], "batch_size", None) if len(args) > 1 else None
-            key = (mode, bs)
-            count = self._target_replay_counts.get(key, 0) + 1
-            self._target_replay_counts[key] = count
-            if count == 1:
-                logger.info("DMTP_TARGET_GRAPH_REPLAY mode=%s B=%s count=1", mode, bs)
-            return original_replay(*args, **kwargs)
+            def audited_replay(
+                *args,
+                _original=original_replay,
+                _counts=replay_counts,
+                _marker=marker,
+                **kwargs,
+            ):
+                mode = self._graph_experiment_mode()
+                bs = getattr(args[1], "batch_size", None) if len(args) > 1 else None
+                key = (mode, bs)
+                count = _counts.get(key, 0) + 1
+                _counts[key] = count
+                if count == 1:
+                    logger.info("%s mode=%s B=%s count=1", _marker, mode, bs)
+                return _original(*args, **kwargs)
 
-        runner.backend.replay = audited_replay
+            runner.backend.replay = audited_replay
 
     def init_cuda_graphs(self):
         controller = self._mtp_first

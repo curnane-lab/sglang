@@ -133,7 +133,10 @@ class MTPFirstController:
         from sglang.srt.speculative.dmtp_selector_graph import DMTPSelectorGraphs
 
         runner = self.worker.draft_model_runner.decode_cuda_graph_runner
-        enabled = getattr(runner, "captured_req_width", None) is not None
+        enabled = (
+            getattr(runner, "captured_req_width", None) is not None
+            and os.getenv("SGLANG_DMTP_ASCEND_DRAFT_GRAPH", "0") != "1"
+        )
         self.t1_selector = DMTPSelectorGraphs(self, t1=True, enable_graph=enabled)
         self.tail_selector = DMTPSelectorGraphs(self, t1=False, enable_graph=enabled)
         self.conditioner_graphs = None
