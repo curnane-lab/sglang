@@ -1,13 +1,125 @@
 """DMTP extension of the upstream DFlash verifier and commit pipeline."""
 
+import json
 import logging
+import os
+import time
 from copy import deepcopy
+from pathlib import Path
+
+import torch
 
 from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
 from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 from sglang.srt.speculative.dmtp_runtime import scoped_config, validate_recipe
 
 logger = logging.getLogger(__name__)
+
+
+class GraphPhaseProfiler:
+    def __init__(self, owner, directory):
+        self.path = Path(directory) / f"rank{get_parallel().tp_rank}.jsonl"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.pending = []
+        self.current = None
+        self.serial = 0
+        self._wrap(
+            owner.target_worker,
+            "forward_batch_generation",
+            lambda args, kwargs: (
+                "target_verify" if kwargs.get("is_verify") else "target_prefill"
+            ),
+        )
+        self._wrap(owner.draft_model_runner, "forward", "dflash_draft")
+        controller = owner._mtp_first
+        self._wrap(controller, "t1", "t1_prepare")
+        self._wrap(controller, "proposal", "df_proposal")
+        self._wrap(controller.native.bridge, "commit", "native_commit_total")
+        self._wrap(
+            controller.native.worker.model_runner, "forward", "native_mtp_forward"
+        )
+        self._wrap(
+            owner,
+            "_append_target_hidden_to_draft_kv_by_loc",
+            "dflash_kv_append",
+        )
+
+    def _wrap(self, owner, name, label):
+        original = getattr(owner, name)
+
+        def wrapped(*args, **kwargs):
+            phase = label(args, kwargs) if callable(label) else label
+            return self.invoke(phase, original, args, kwargs)
+
+        setattr(owner, name, wrapped)
+
+    def invoke(self, label, original, args, kwargs):
+        stream = torch.npu.current_stream()
+        start = torch.npu.Event(enable_timing=True)
+        end = torch.npu.Event(enable_timing=True)
+        wall = time.perf_counter()
+        start.record(stream)
+        try:
+            return original(*args, **kwargs)
+        finally:
+            end.record(stream)
+            if self.current is not None:
+                self.current["events"].append(
+                    {
+                        "label": label,
+                        "start": start,
+                        "end": end,
+                        "cpu_ms": (time.perf_counter() - wall) * 1000,
+                    }
+                )
+
+    def start_round(self, mode, forward_mode, batch_size):
+        self.flush()
+        self.serial += 1
+        self.current = {
+            "serial": self.serial,
+            "mode": mode,
+            "forward_mode": forward_mode,
+            "batch_size": batch_size,
+            "events": [],
+        }
+        stream = torch.npu.current_stream()
+        self.round_start = torch.npu.Event(enable_timing=True)
+        self.round_wall = time.perf_counter()
+        self.round_start.record(stream)
+
+    def finish_round(self):
+        end = torch.npu.Event(enable_timing=True)
+        end.record(torch.npu.current_stream())
+        self.current["events"].append(
+            {
+                "label": "round",
+                "start": self.round_start,
+                "end": end,
+                "cpu_ms": (time.perf_counter() - self.round_wall) * 1000,
+            }
+        )
+        self.pending.append(self.current)
+        self.current = None
+
+    def flush(self):
+        pending = []
+        for record in self.pending:
+            if not all(event["end"].query() for event in record["events"]):
+                pending.append(record)
+                continue
+            result = {**record}
+            result["events"] = [
+                {
+                    "label": event["label"],
+                    "npu_ms": event["start"].elapsed_time(event["end"]),
+                    "cpu_ms": event["cpu_ms"],
+                }
+                for event in record["events"]
+            ]
+            with self.path.open("a") as handle:
+                handle.write(json.dumps(result) + "\n")
+        self.pending = pending
 
 
 class DMTPWorkerV2(DFlashWorkerV2):
@@ -120,6 +232,46 @@ class DMTPWorkerV2(DFlashWorkerV2):
         # keeps the explicit MTP T1 and samples only the six MASK hidden rows.
         return self._mtp_first.df_tail if self._mtp_first.two_graphs else None
 
+    def _graph_experiment_mode(self):
+        path = os.getenv("DMTP_GRAPH_CONTROL_FILE")
+        mode = Path(path).read_text().strip() if path else "on"
+        if mode not in ("on", "off"):
+            raise ValueError(f"Unknown DMTP graph experiment mode: {mode}")
+        return mode
+
+    def _install_graph_experiment(self):
+        if (
+            os.getenv("SGLANG_DMTP_ASCEND_TARGET_GRAPH", "0") != "1"
+            or getattr(self, "_graph_experiment_installed", False)
+        ):
+            return
+        runner = self.target_worker.model_runner.decode_cuda_graph_runner
+        if runner is None:
+            return
+        self._graph_experiment_installed = True
+        original_can_run = runner.can_run_graph
+
+        def controlled_can_run(*args, **kwargs):
+            if self._graph_experiment_mode() == "off":
+                return False
+            return original_can_run(*args, **kwargs)
+
+        runner.can_run_graph = controlled_can_run
+        original_replay = runner.backend.replay
+        self._target_replay_counts = {}
+
+        def audited_replay(*args, **kwargs):
+            mode = self._graph_experiment_mode()
+            bs = getattr(args[1], "batch_size", None) if len(args) > 1 else None
+            key = (mode, bs)
+            count = self._target_replay_counts.get(key, 0) + 1
+            self._target_replay_counts[key] = count
+            if count == 1:
+                logger.info("DMTP_TARGET_GRAPH_REPLAY mode=%s B=%s count=1", mode, bs)
+            return original_replay(*args, **kwargs)
+
+        runner.backend.replay = audited_replay
+
     def init_cuda_graphs(self):
         controller = self._mtp_first
         if controller.two_graphs:
@@ -152,11 +304,13 @@ class DMTPWorkerV2(DFlashWorkerV2):
             if any(width != self._mtp_first.draft_slots for width in widths):
                 raise RuntimeError(f"DMTP DF capture/metadata width mismatch: {widths}")
         backend = self.draft_model_runner.attn_backend
-        anchor = getattr(backend, "mtp_anchor_fa3", None)
+        anchor = getattr(backend, "mtp_anchor_fa3", None) or getattr(
+            backend, "mtp_anchor_ascend", None
+        )
         if captured_width is not None and (
             anchor is None or anchor.capture_calls < 1
         ):
-            raise RuntimeError("DMTP anchor-relative FA3 adapter was not captured")
+            raise RuntimeError("DMTP anchor-relative attention adapter was not captured")
         self._mtp_first.native.init_cuda_graphs()
         self._mtp_first.init_graphs()
 

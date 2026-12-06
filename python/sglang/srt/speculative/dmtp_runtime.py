@@ -65,11 +65,24 @@ def validate_recipe():
             raise ValueError("Ascend DMTP does not support enable_strict_thinking")
         if cfg("enable_hierarchical_cache"):
             raise ValueError("Ascend DMTP does not support HiCache")
-        if not cuda_graph_fully_disabled() or not cfg("disable_overlap_schedule"):
+        graph_prototype = any(
+            os.getenv(name, "0") == "1"
+            for name in (
+                "SGLANG_DMTP_ASCEND_DRAFT_GRAPH",
+                "SGLANG_DMTP_ASCEND_TARGET_GRAPH",
+            )
+        )
+        if (
+            not graph_prototype and not cuda_graph_fully_disabled()
+        ) or not cfg("disable_overlap_schedule"):
             raise ValueError(
                 "Ascend DMTP requires decode/prefill graphs and overlap scheduling "
                 "to be disabled"
             )
+        if graph_prototype and cuda_graph_fully_disabled():
+            raise ValueError("Ascend DMTP graph prototype requires decode graphs")
+        if graph_prototype and os.getenv("SGLANG_DFLASH_SEQUENTIAL_VERIFY", "0") == "1":
+            raise ValueError("Ascend DMTP graph prototype requires default verify")
         graph_flags = (
             "SGLANG_MTP_PREFIX_MTP_GRAPH",
             "SGLANG_MTP_PREFIX_TWO_DRAFT_GRAPHS",

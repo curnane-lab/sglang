@@ -116,6 +116,7 @@ class AnchorAscendForward:
         self.slots = backend.speculative_num_draft_tokens
         assert self.slots == 8
         self.attention = AscendDMTPAttention(backend, draft_block=True)
+        self.capture_calls = self.eager_calls = 0
 
     def _visible_slots(self, batch):
         return self.attention._visible_slots(batch)
@@ -124,6 +125,10 @@ class AnchorAscendForward:
         if not batch.forward_mode.is_target_verify():
             return self.original(q, k, v, layer, batch, save_kv_cache, **kwargs)
         assert 1 <= batch.batch_size <= 32 and q.shape[0] == batch.batch_size * self.slots
+        if torch.npu.is_current_stream_capturing():
+            self.capture_calls += 1
+        else:
+            self.eager_calls += 1
         return self.attention(q, k, v, layer, batch, save_kv_cache, **kwargs)
 
 
