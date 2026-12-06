@@ -48,9 +48,19 @@ its fixed attention metadata. Selector execution, native MTP commit, draft KV
 append and prefill remain outside these graphs. This is not full DMTP graph mode
 and does not enable the legacy CUDA/FA3 graph switches.
 
-For same-server A/B experiments, `DMTP_GRAPH_CONTROL_FILE` may contain `off`,
-`target`, `draft`, or `on`; without that file the enabled prototype is `on`.
-`DMTP_PHASE_EVENTS_DIR` enables optional per-rank NPU stream-event timing. These
+Select `off`, `target`, `draft`, or `on` once at startup with `DMTP_GRAPH_MODE`.
+The default is `on`, subject to the two independent feature switches above.
+`DMTP_GRAPH_CONTROL_FILE` is a legacy alternative and is read only once during
+initialization. Runtime edits do not switch modes; use separate server processes
+for A/B tests. An enabled part must have a real full decode graph runner and eager
+prefill runner. Every disabled part is explicitly barred from decode replay,
+including a full target runner when only draft is enabled. Startup rejects an
+unknown runner or a prefill graph instead of failing in the scheduler.
+
+`DMTP_PHASE_EVENTS_DIR` enables optional per-rank NPU stream-event timing. Each
+round is synchronized and written before the worker returns, including the last
+round, so no extra request is needed to flush timing records. This profiling mode
+is not free and should be held constant across compared configurations. These
 controls are experiment interfaces, not production scheduling policy.
 
 The Ascend adapter gathers the most recent 4096 committed-prefix positions plus
@@ -62,8 +72,18 @@ adjustment when deriving the committed prefix. The eager path retains its
 original variable-length behavior unless
 `SGLANG_DMTP_ASCEND_FIXED_SDPA_EAGER=1` explicitly selects the same fixed layout.
 `SGLANG_DMTP_ASCEND_DRAFT_PARITY_CHECK=1` adds a first-pass-per-batch comparison
-of graph and fixed-layout eager hidden states, slots and masks; use it during
-warmup, not for performance measurements.
+of graph and fixed-layout eager hidden states, slots and masks. It explicitly
+selects fixed-layout eager for the reference even when `FIXED_SDPA_EAGER=0`, and
+requires the draft graph switch at startup; use it during warmup, not for
+performance measurements.
+
+Ascend native-MTP prefill and prefix-cache hits rebuild all native tokens in
+256-token continuation chunks whenever a prefix is present or the input exceeds
+one chunk. This bounds a single request's causal mask to 256 by 512 bool entries
+(128 KiB), including the first 32K prefill, instead of materializing a 32K-square
+1 GiB mask. It does not yet reuse native prefix KV: the whole native sequence is
+still replayed in bounded chunks. Small inputs without a prefix retain the
+original single-pass native path.
 
 ### Validation snapshot, 2026-12-06
 
@@ -94,9 +114,80 @@ same-layout eager output, K-pool and V-pool bitwise equal. Fixed masked SDPA is
 not bitwise equal to the original variable-length eager attention, so this is
 not a claim of bitwise equivalence between those two attention implementations.
 
-The complete manual regression suite passes 79 tests, including the eight
-fixed-graph tests in `test_ascend_fixed_graph.py`. Coverage does not include
-B>2, sampling, long-context or production-load SLAs. The fixed 4096+8 layout
+At commit `9231b39`, the complete manual regression suite passed 79 tests,
+including the eight fixed-graph tests in `test_ascend_fixed_graph.py`. That
+snapshot did not cover B>2, sampling, long-context or production-load SLAs. The fixed 4096+8 layout
 adds attention work and graph memory and is not a native paged-attention
 implementation. Selector/native-MTP capture, native variable-layout attention
 and broader workload validation remain future work.
+
+### Independent-process review follow-up, 2026-12-06
+
+The review configuration used Qwen3.6-27B on 910B3, TP2, BF16, greedy sampling,
+eager prefill, overlap scheduling off and full decode graphs at B1/B2. Modes ran
+in separate server processes with startup-fixed graph controls. Each mode ran a
+64-token B2 warmup, two 256-token B2 rounds, a 64-token B1 warmup after changing
+request slots, two 256-token B1 rounds, a 4352-token window-crossing request and
+another B1 request after that window. TPOT is mean request `e2e_latency / 256`,
+including prefill. References are the first no-spec graph outputs for each
+request and output length; warmup prefixes are not reused as longer-request
+references. DMTP runs included synchronous per-round phase-event profiling;
+no-spec and DFlash2 did not, so include that instrumentation difference when
+interpreting the end-to-end ratios.
+
+| Configuration | B1 TPOT | B1 speedup vs no-spec | B2 TPOT | B2 speedup vs no-spec |
+| --- | ---: | ---: | ---: | ---: |
+| No-spec graph | 35.6101 ms | 1.0000x | 36.7527 ms | 1.0000x |
+| DMTP target graph + fixed eager draft | 19.4587 ms | 1.8300x | 20.9851 ms | 1.7514x |
+| DMTP target + draft graph | 15.2271 ms | 2.3386x | 17.0883 ms | 2.1508x |
+| DFlash2 target + draft graph | 23.9057 ms | 1.4896x | 28.7637 ms | 1.2777x |
+
+Keeping target graph and the fixed draft-attention layout constant, enabling the
+DMTP draft graph improved TPOT by **1.2779x at B1** and **1.2280x at B2**.
+DMTP target+draft was about **1.57x / 1.68x** DFlash2's TPOT at B1/B2. Mean
+accept lengths were 5.3333 / 5.2148 for both DMTP modes and 2.4381 / 2.1994 for
+DFlash2. All 11 requests in each speculative configuration matched the
+corresponding no-spec reference token for token. All 11 DMTP graph/fixed-eager
+pairs also matched with unchanged accept lengths. Target and draft replay were
+audited in the relevant graph configurations, including both DFlash2 runners.
+This exceeds the 1.10x end-to-end threshold at both measured batch sizes, without
+claiming coverage of other workloads.
+
+B1/B2 first-pass parity passed on both ranks with `DRAFT_PARITY_CHECK=1` and
+`FIXED_SDPA_EAGER=0`: hidden states, slots and masks matched the explicitly
+selected fixed-layout eager reference exactly. The original switch value was
+restored after the check. A separate dummy-weight draft-only startup test showed
+real draft replay with no target replay. The target/fixed-eager run archived 905
+complete phase records per TP rank, including the final EXTEND record, without an
+extra flush request. The complete manual suite passes **87 tests**: 71 pre-existing
+checks and 16 in `test_ascend_fixed_graph.py`.
+
+This follow-up covers B2-to-B1 slot changes and generation across the 4096-token
+draft window. It does not establish B>2, sampling, or production-load SLAs, and
+it does not bring selector or native-MTP execution into the DMTP graphs.
+
+### 32K prefix-cache follow-up
+
+The 32K test used `DMTP_GRAPH_MODE=on` with radix cache enabled,
+`--hybrid-cache-checkpoints-level 3` and `--chunked-prefill-size 256`. These cache
+settings publish intermediate Mamba states near the end of the prompt. With the
+default checkpoint level, a dummy-weight scheduling probe showed a 32752-token
+Full-KV match but zero usable prefix: the final Mamba state was at 32768 and no
+usable intermediate state had been published for the next request's one-token
+logit reserve. The level-3/256 configuration produced a 32512-token match in the
+same probe and in the real-weight run.
+
+For the real-weight run, the cold request prefilled 32768 tokens and emitted one
+token in 132.4877 s. The repeated request then hit **32512 cached tokens** and
+emitted 32 tokens in **3.0000 s**. Both outputs matched the independent no-spec
+reference. The 44.16x cold/hit wall-time ratio describes this cache-reuse scenario,
+not a general serving SLA; the cold case intentionally used 256-token target
+prefill chunks to create useful checkpoints.
+
+Target Full KV and Mamba state are reused at the 32512-token checkpoint. Native
+MTP prefix KV is **not** reused: native-MTP still rebuilds every native token in
+256-token continuation chunks. The code and regression tests bound a single
+request's causal mask to 128 KiB per chunk instead of a 1 GiB 32K-square mask;
+no unbounded-mask OOM occurred. No native forward-count or native event archive
+is claimed for this run. Real per-round timing-tail flushing is independently
+covered by the 905-record target/fixed-eager archive described above.

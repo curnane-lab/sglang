@@ -135,38 +135,312 @@ class FixedAnchorMetadataTests(unittest.TestCase):
 
 
 class GraphPhaseControlTests(unittest.TestCase):
-    def test_target_and_draft_controls_are_independent(self):
-        target = SimpleNamespace(
-            can_run_graph=lambda batch: True,
-            backend=SimpleNamespace(replay=lambda *args: None),
-        )
-        draft = SimpleNamespace(
-            can_run_graph=lambda batch: True,
-            backend=SimpleNamespace(replay=lambda *args: None),
-        )
+    @staticmethod
+    def runner(graph):
+        from sglang.srt.model_executor.runner.eager_runner import EagerRunner
+
+        cls = DecodeCudaGraphRunner if graph else EagerRunner
+        runner = cls.__new__(cls)
+        runner.can_run_graph = lambda batch: graph
+        if graph:
+            runner.backend = SimpleNamespace(replay=lambda *args: None)
+        return runner
+
+    def make_worker(self, target_graph=True, draft_graph=True, prefill_graph=False):
+        from sglang.srt.model_executor.runner.eager_runner import EagerRunner
+
+        prefill = self.runner(prefill_graph)
+        if prefill_graph:
+            self.assertNotIsInstance(prefill, EagerRunner)
         worker = DMTPWorkerV2.__new__(DMTPWorkerV2)
         worker._target_worker = SimpleNamespace(
-            model_runner=SimpleNamespace(decode_cuda_graph_runner=target)
+            model_runner=SimpleNamespace(
+                decode_cuda_graph_runner=self.runner(target_graph),
+                prefill_cuda_graph_runner=prefill,
+            )
         )
-        worker.draft_model_runner = SimpleNamespace(decode_cuda_graph_runner=draft)
+        worker.draft_model_runner = SimpleNamespace(
+            decode_cuda_graph_runner=self.runner(draft_graph),
+            prefill_cuda_graph_runner=self.runner(True) if prefill_graph else None,
+        )
+        return worker
+
+    def install(self, worker, control, mode="on", target="1", draft="1"):
+        control.write_text(mode)
+        env = {
+            "SGLANG_DMTP_ASCEND_TARGET_GRAPH": target,
+            "SGLANG_DMTP_ASCEND_DRAFT_GRAPH": draft,
+            "DMTP_GRAPH_CONTROL_FILE": str(control),
+        }
+        with patch.dict(os.environ, env):
+            worker._install_graph_experiment()
+        return worker
+
+    def test_target_and_draft_controls_are_independent(self):
         with tempfile.TemporaryDirectory() as directory:
             control = Path(directory) / "mode"
-            env = {
-                "SGLANG_DMTP_ASCEND_TARGET_GRAPH": "1",
-                "SGLANG_DMTP_ASCEND_DRAFT_GRAPH": "1",
-                "DMTP_GRAPH_CONTROL_FILE": str(control),
-            }
-            with patch.dict(os.environ, env):
-                worker._install_graph_experiment()
-                for mode, target_enabled, draft_enabled in (
-                    ("off", False, False),
-                    ("target", True, False),
-                    ("draft", False, True),
-                    ("on", True, True),
-                ):
-                    control.write_text(mode)
-                    self.assertEqual(target.can_run_graph(object()), target_enabled)
-                    self.assertEqual(draft.can_run_graph(object()), draft_enabled)
+            for mode, target_enabled, draft_enabled in (
+                ("off", False, False),
+                ("target", True, False),
+                ("draft", False, True),
+                ("on", True, True),
+            ):
+                with self.subTest(mode=mode):
+                    worker = self.install(self.make_worker(), control, mode)
+                    self.assertEqual(
+                        worker.target_worker.model_runner.decode_cuda_graph_runner.can_run_graph(object()),
+                        target_enabled,
+                    )
+                    self.assertEqual(
+                        worker.draft_model_runner.decode_cuda_graph_runner.can_run_graph(object()),
+                        draft_enabled,
+                    )
+
+    def test_mode_is_read_once_and_draft_only_blocks_target_replay(self):
+        with tempfile.TemporaryDirectory() as directory:
+            control = Path(directory) / "mode"
+            worker = self.install(
+                self.make_worker(), control, mode="draft", target="0", draft="1"
+            )
+            target = worker.target_worker.model_runner.decode_cuda_graph_runner
+            draft = worker.draft_model_runner.decode_cuda_graph_runner
+            control.unlink()
+            for _ in range(3):
+                self.assertFalse(target.can_run_graph(object()))
+                self.assertTrue(draft.can_run_graph(object()))
+                self.assertEqual(worker._graph_experiment_mode(), "draft")
+            self.assertEqual(getattr(worker, "_target_replay_counts", {}), {})
+            self.assertEqual(set(worker._draft_replay_counts), set())
+
+    def test_enabled_graph_rejects_eager_decode_runner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            control = Path(directory) / "mode"
+            for target_graph, draft_graph, target_flag, draft_flag in (
+                (False, True, "1", "0"),
+                (True, False, "0", "1"),
+            ):
+                with self.subTest(target=target_flag, draft=draft_flag):
+                    worker = self.make_worker(target_graph, draft_graph)
+                    with self.assertRaisesRegex(ValueError, "full decode graph capture"):
+                        self.install(
+                            worker, control, target=target_flag, draft=draft_flag
+                        )
+
+    def test_prefill_graph_is_rejected_before_first_request(self):
+        with tempfile.TemporaryDirectory() as directory:
+            worker = self.make_worker(target_graph=False, prefill_graph=True)
+            with self.assertRaisesRegex(ValueError, "eager target prefill"):
+                self.install(worker, Path(directory) / "mode")
+
+    def test_parity_forces_fixed_eager_and_restores_graph_state(self):
+        anchor = SimpleNamespace(fixed_eager=False, fixed_mode=True)
+        original_can_run = Mock(return_value=True)
+
+        def init_metadata(batch):
+            anchor.fixed_mode = anchor.fixed_eager
+
+        hidden = torch.arange(16, dtype=torch.float32).reshape(8, 2)
+        anchor.visible_slots = torch.arange(16).reshape(1, 16)
+        anchor.visible_mask = torch.ones(1, 16, dtype=torch.bool)
+
+        def forward(batch):
+            self.assertTrue(anchor.fixed_mode)
+            self.assertFalse(runner.can_run_graph(batch))
+            return SimpleNamespace(
+                logits_output=SimpleNamespace(hidden_states=hidden)
+            )
+
+        runner = SimpleNamespace(
+            can_run_graph=original_can_run,
+            buffers=SimpleNamespace(
+                seq_lens=torch.tensor([37]),
+                req_pool_indices=torch.tensor([0]),
+                out_cache_loc=torch.arange(8),
+            ),
+        )
+        worker = DMTPWorkerV2.__new__(DMTPWorkerV2)
+        worker.draft_model_runner = SimpleNamespace(
+            decode_cuda_graph_runner=runner,
+            attn_backend=SimpleNamespace(
+                mtp_anchor_ascend=anchor, init_forward_metadata=init_metadata
+            ),
+            forward=forward,
+        )
+        batch = SimpleNamespace(
+            seq_lens=torch.tensor([37]),
+            req_pool_indices=torch.tensor([0]),
+            out_cache_loc=torch.arange(8),
+        )
+        worker._check_draft_forward_parity(
+            batch, 1, SimpleNamespace(hidden_states=hidden)
+        )
+        self.assertIs(runner.can_run_graph, original_can_run)
+        self.assertFalse(anchor.fixed_eager)
+        self.assertTrue(anchor.fixed_mode)
+
+
+class GraphPhaseProfilerTests(unittest.TestCase):
+    def test_finish_round_writes_tail_without_another_round(self):
+        import json
+        from unittest.mock import patch
+
+        class Event:
+            def record(self, stream):
+                pass
+
+            def query(self):
+                return True
+
+            def elapsed_time(self, other):
+                return 3.5
+
+        with tempfile.TemporaryDirectory() as directory:
+            from sglang.srt.speculative.dmtp_worker import GraphPhaseProfiler
+
+            profiler = GraphPhaseProfiler.__new__(GraphPhaseProfiler)
+            profiler.path = Path(directory) / "rank0.jsonl"
+            profiler.pending = []
+            profiler.current = {"serial": 1, "events": []}
+            profiler.round_start = Event()
+            profiler.round_wall = 0.0
+            with (
+                patch("torch.npu.current_stream", return_value=object()),
+                patch("torch.npu.Event", return_value=Event()),
+                patch("torch.npu.synchronize") as synchronize,
+            ):
+                profiler.finish_round()
+            self.assertEqual(profiler.pending, [])
+            self.assertIsNone(profiler.current)
+            record = json.loads(profiler.path.read_text())
+            self.assertEqual(record["events"][-1]["label"], "round")
+            self.assertEqual(record["events"][-1]["npu_ms"], 3.5)
+            synchronize.assert_called_once_with()
+
+
+class AscendPrefixReplayTests(unittest.TestCase):
+    def test_graph_recipe_uses_bounded_native_prefix_chunks(self):
+        from sglang.srt.speculative.mtp_first_controller import MTPFirstController
+
+        calls = []
+
+        class Native:
+            target_mapping = SimpleNamespace(req_to_token=torch.arange(16).reshape(1, -1))
+            worker = SimpleNamespace(
+                model_runner=SimpleNamespace(
+                    req_to_token_pool=SimpleNamespace(
+                        req_to_token=torch.arange(16).reshape(1, -1)
+                    )
+                )
+            )
+            bridge = None
+
+            def append(self, tokens, hidden, reqs, slots, prefixes, lengths, *, continuation=False):
+                calls.append((prefixes, lengths, continuation))
+                return (tokens + 1000).reshape(-1, 1)
+
+        controller = MTPFirstController.__new__(MTPFirstController)
+        controller.native = Native()
+        controller.ascend_backend = True
+        controller.ascend_sequential = False
+        controller.native_replay_chunk_size = 4
+        controller.final_buffer = torch.tensor([[100], [101]])
+        controller.target_hidden_cache = (1000 + torch.arange(16)).reshape(-1, 1)
+        controller.states = {}
+        controller.request = 0
+        controller.trace_dir = None
+        controller.two_graphs = False
+        request = SimpleNamespace(get_fill_ids=lambda: [*range(8), 100, 101])
+        batch = SimpleNamespace(
+            extend_lens=[2],
+            prefix_lens=[8],
+            input_ids=torch.tensor([100, 101]),
+            out_cache_loc=torch.tensor([8, 9]),
+            req_pool_indices=torch.tensor([0]),
+            reqs=[request],
+        )
+        controller.prefill(batch, torch.tensor([999]), torch.zeros(2, 1))
+        self.assertEqual(
+            calls,
+            [([0], [4], False), ([4], [4], True), ([8], [2], True)],
+        )
+        self.assertEqual(controller.states[0].hidden.item(), 1999)
+
+
+    def test_long_initial_prefill_is_bounded_too(self):
+        from sglang.srt.speculative.mtp_first_controller import MTPFirstController
+
+        calls = []
+
+        class Native:
+            bridge = None
+
+            def append(self, tokens, hidden, reqs, slots, prefixes, lengths, *, continuation=False):
+                calls.append((tokens.tolist(), prefixes, lengths, continuation))
+                return (tokens + 1000).reshape(-1, 1)
+
+        controller = MTPFirstController.__new__(MTPFirstController)
+        controller.native = Native()
+        controller.ascend_backend = True
+        controller.ascend_sequential = False
+        controller.native_replay_chunk_size = 4
+        controller.final_buffer = torch.arange(100, 110).reshape(-1, 1)
+        controller.target_hidden_cache = None
+        controller.states = {}
+        controller.request = 0
+        controller.trace_dir = None
+        controller.two_graphs = False
+        batch = SimpleNamespace(
+            extend_lens=[10],
+            prefix_lens=[0],
+            input_ids=torch.arange(100, 110),
+            out_cache_loc=torch.arange(10),
+            req_pool_indices=torch.tensor([0]),
+            reqs=[SimpleNamespace()],
+        )
+        controller.prefill(batch, torch.tensor([999]), torch.zeros(10, 1))
+        self.assertEqual(
+            [(prefixes, lengths, continuation) for _, prefixes, lengths, continuation in calls],
+            [([0], [4], False), ([4], [4], True), ([8], [2], True)],
+        )
+        self.assertEqual(
+            [token for tokens, _, _, _ in calls for token in tokens],
+            [*range(101, 110), 999],
+        )
+
+
+class GraphRecipeValidationTests(unittest.TestCase):
+    def test_parity_switch_requires_draft_graph(self):
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.speculative.dmtp_runtime import validate_recipe
+
+        fields = {
+            "enable_lora": False,
+            "enable_two_batch_overlap": False,
+            "enable_unified_memory": False,
+            "speculative_dflash_draft_kv_ring": False,
+            "disaggregation_mode": "null",
+            "speculative_draft_attention_backend": "ascend",
+            "quantization": None,
+            "enable_strict_thinking": False,
+            "enable_hierarchical_cache": False,
+            "disable_overlap_schedule": True,
+            "page_size": 16,
+            "speculative_num_draft_tokens": 8,
+            "max_running_requests": 2,
+        }
+        with (
+            get_context().override_server_args(**fields),
+            patch.dict(
+                os.environ,
+                {
+                    "SGLANG_DMTP_ASCEND_DRAFT_PARITY_CHECK": "1",
+                    "SGLANG_DMTP_ASCEND_DRAFT_GRAPH": "0",
+                    "SGLANG_DMTP_ASCEND_TARGET_GRAPH": "0",
+                },
+            ),
+            self.assertRaisesRegex(ValueError, "parity requires"),
+        ):
+            validate_recipe()
 
 
 class SelectorScopeTests(unittest.TestCase):

@@ -101,8 +101,11 @@ class GraphPhaseProfiler:
         )
         self.pending.append(self.current)
         self.current = None
+        self.flush(wait=True)
 
-    def flush(self):
+    def flush(self, wait=False):
+        if wait and self.pending:
+            torch.npu.synchronize()
         pending = []
         for record in self.pending:
             if not all(event["end"].query() for event in record["events"]):
@@ -233,38 +236,133 @@ class DMTPWorkerV2(DFlashWorkerV2):
         return self._mtp_first.df_tail if self._mtp_first.two_graphs else None
 
     def _graph_experiment_mode(self):
+        mode = self.__dict__.get("_graph_experiment_selected_mode")
+        if mode is not None:
+            return mode
+        selected = os.getenv("DMTP_GRAPH_MODE")
         path = os.getenv("DMTP_GRAPH_CONTROL_FILE")
-        mode = Path(path).read_text().strip() if path else "on"
+        if selected and path:
+            raise ValueError("Use only one DMTP graph mode selector")
+        mode = selected or (Path(path).read_text().strip() if path else "on")
         if mode not in ("on", "off", "target", "draft"):
             raise ValueError(f"Unknown DMTP graph experiment mode: {mode}")
+        self._graph_experiment_selected_mode = mode
         return mode
 
+    def graph_part_enabled(self, part):
+        return part in self.__dict__.get("_graph_enabled_parts", set())
+
+    def _forward_draft_fixed_eager_parity(self, forward_batch):
+        graph_runner = self.draft_model_runner.decode_cuda_graph_runner
+        backend = self.draft_model_runner.attn_backend
+        anchor = backend.mtp_anchor_ascend
+        original_can_run = graph_runner.can_run_graph
+        original_fixed_eager = anchor.fixed_eager
+        original_fixed_mode = anchor.fixed_mode
+        try:
+            anchor.fixed_eager = True
+            graph_runner.can_run_graph = lambda batch: False
+            backend.init_forward_metadata(forward_batch)
+            if not anchor.fixed_mode:
+                raise RuntimeError("DMTP parity did not select fixed-layout eager")
+            return self.draft_model_runner.forward(forward_batch)
+        finally:
+            graph_runner.can_run_graph = original_can_run
+            anchor.fixed_eager = original_fixed_eager
+            anchor.fixed_mode = original_fixed_mode
+
+    def _check_draft_forward_parity(self, forward_batch, bs, graph_logits_output):
+        graph_hidden = graph_logits_output.hidden_states.clone()
+        backend = self.draft_model_runner.attn_backend
+        anchor = backend.mtp_anchor_ascend
+        graph_slots = anchor.visible_slots[:bs].clone()
+        graph_mask = anchor.visible_mask[:bs].clone()
+        eager_out = self._forward_draft_fixed_eager_parity(forward_batch)
+        eager_hidden = eager_out.logits_output.hidden_states
+        slots_equal = torch.equal(graph_slots, anchor.visible_slots[:bs])
+        mask_equal = torch.equal(graph_mask, anchor.visible_mask[:bs])
+        hidden_equal = torch.equal(graph_hidden, eager_hidden)
+        graph_runner = self.draft_model_runner.decode_cuda_graph_runner
+        logger.info(
+            "DMTP_DRAFT_METADATA_DEBUG B=%d graph_seq=%s live_seq=%s "
+            "graph_req=%s live_req=%s graph_blocks=%s eager_blocks=%s "
+            "graph_valid=%s eager_valid=%s graph_out=%s live_out=%s",
+            bs,
+            graph_runner.buffers.seq_lens[:bs].cpu().tolist(),
+            forward_batch.seq_lens.cpu().tolist(),
+            graph_runner.buffers.req_pool_indices[:bs].cpu().tolist(),
+            forward_batch.req_pool_indices.cpu().tolist(),
+            graph_slots[:, -8:].cpu().tolist(),
+            anchor.visible_slots[:bs, -8:].cpu().tolist(),
+            graph_mask.sum(dim=-1).cpu().tolist(),
+            anchor.visible_mask[:bs].sum(dim=-1).cpu().tolist(),
+            graph_runner.buffers.out_cache_loc[: bs * 8].cpu().tolist(),
+            forward_batch.out_cache_loc.cpu().tolist(),
+        )
+        logger.info(
+            "DMTP_DRAFT_FORWARD_PARITY B=%d hidden_exact=%s slots_exact=%s "
+            "mask_exact=%s fixed_mode=%s fixed_eager=%s max_abs_error=%s",
+            bs,
+            hidden_equal,
+            slots_equal,
+            mask_equal,
+            anchor.fixed_mode,
+            anchor.fixed_eager,
+            0.0
+            if hidden_equal
+            else (graph_hidden.float() - eager_hidden.float()).abs().max().item(),
+        )
+        if not (hidden_equal and slots_equal and mask_equal and anchor.fixed_mode):
+            raise RuntimeError("DMTP draft graph/fixed-eager forward parity failed")
+
     def _install_graph_experiment(self):
-        if getattr(self, "_graph_experiment_installed", False):
+        if self.__dict__.get("_graph_experiment_installed", False):
             return
-        self._graph_experiment_installed = True
+        requested = any(
+            os.getenv(f"SGLANG_DMTP_ASCEND_{part.upper()}_GRAPH", "0") == "1"
+            for part in ("target", "draft")
+        )
+        if not requested and not os.getenv("DMTP_GRAPH_CONTROL_FILE"):
+            return
+        mode = self._graph_experiment_mode()
+        from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+            DecodeCudaGraphRunner,
+        )
+        from sglang.srt.model_executor.runner.eager_runner import EagerRunner
+
+        enabled_parts = set()
         for part in ("target", "draft"):
-            if os.getenv(f"SGLANG_DMTP_ASCEND_{part.upper()}_GRAPH", "0") != "1":
-                continue
             model_runner = (
                 self.target_worker.model_runner
                 if part == "target"
                 else self.draft_model_runner
             )
+            prefill_runner = model_runner.prefill_cuda_graph_runner
+            if prefill_runner is not None and not isinstance(prefill_runner, EagerRunner):
+                raise ValueError(f"Ascend DMTP requires eager {part} prefill")
+            if part == "target" and not isinstance(prefill_runner, EagerRunner):
+                raise ValueError("Ascend DMTP requires an eager target prefill runner")
             runner = model_runner.decode_cuda_graph_runner
-            if runner is None:
+            enabled = (
+                os.getenv(f"SGLANG_DMTP_ASCEND_{part.upper()}_GRAPH", "0") == "1"
+                and mode in ("on", part)
+            )
+            if enabled:
+                if not isinstance(runner, DecodeCudaGraphRunner):
+                    raise ValueError(
+                        f"Ascend DMTP {part} graph requires full decode graph capture; "
+                        f"got {type(runner).__name__}"
+                    )
+                if not callable(getattr(runner.backend, "replay", None)):
+                    raise ValueError(f"Ascend DMTP {part} graph backend cannot replay")
+                enabled_parts.add(part)
+            else:
+                if not isinstance(runner, (EagerRunner, DecodeCudaGraphRunner)):
+                    raise ValueError(
+                        f"Unknown Ascend DMTP {part} decode runner: {type(runner).__name__}"
+                    )
+                runner.can_run_graph = lambda batch: False
                 continue
-            original_can_run = runner.can_run_graph
-            enabled_modes = ("on", part)
-
-            def controlled_can_run(
-                *args, _original=original_can_run, _modes=enabled_modes, **kwargs
-            ):
-                if self._graph_experiment_mode() not in _modes:
-                    return False
-                return _original(*args, **kwargs)
-
-            runner.can_run_graph = controlled_can_run
             original_replay = runner.backend.replay
             replay_counts = {}
             setattr(self, f"_{part}_replay_counts", replay_counts)
@@ -277,7 +375,6 @@ class DMTPWorkerV2(DFlashWorkerV2):
                 _marker=marker,
                 **kwargs,
             ):
-                mode = self._graph_experiment_mode()
                 bs = getattr(args[1], "batch_size", None) if len(args) > 1 else None
                 key = (mode, bs)
                 count = _counts.get(key, 0) + 1
@@ -287,6 +384,9 @@ class DMTPWorkerV2(DFlashWorkerV2):
                 return _original(*args, **kwargs)
 
             runner.backend.replay = audited_replay
+        self._graph_enabled_parts = frozenset(enabled_parts)
+        self._graph_experiment_installed = True
+        logger.info("DMTP_GRAPH_MODE mode=%s enabled=%s", mode, sorted(enabled_parts))
 
     def init_cuda_graphs(self):
         controller = self._mtp_first
@@ -329,6 +429,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
             raise RuntimeError("DMTP anchor-relative attention adapter was not captured")
         self._mtp_first.native.init_cuda_graphs()
         self._mtp_first.init_graphs()
+        self._install_graph_experiment()
 
     def _validate_phase1_sampling_support(self, batch):
         if not batch.forward_mode.is_idle():

@@ -69,8 +69,9 @@ class MTPFirstController:
             raise ValueError("MTP-first must not use mock acceptance")
         self.draft_slots = 8
         self.worker = worker
+        self.ascend_backend = args.speculative_draft_attention_backend == "ascend"
         self.ascend_sequential = (
-            args.speculative_draft_attention_backend == "ascend"
+            self.ascend_backend
             and os.getenv("SGLANG_DFLASH_SEQUENTIAL_VERIFY", "0") == "1"
         )
         self.native_replay_chunk_size = 256
@@ -343,7 +344,11 @@ class MTPFirstController:
                 native_prefixes.append(0)
                 native_lengths.append(n)
             start += n
-        if getattr(self, "ascend_sequential", False) and any(prefixes):
+        bounded_replay = (
+            getattr(self, "ascend_backend", False)
+            or getattr(self, "ascend_sequential", False)
+        ) and (any(prefixes) or max(native_lengths) > self.native_replay_chunk_size)
+        if bounded_replay:
             hidden = self._append_prefix_replay_chunks(
                 torch.cat(tokens),
                 torch.cat(hidden_rows),

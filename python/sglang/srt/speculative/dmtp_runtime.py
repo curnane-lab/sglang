@@ -65,6 +65,21 @@ def validate_recipe():
             raise ValueError("Ascend DMTP does not support enable_strict_thinking")
         if cfg("enable_hierarchical_cache"):
             raise ValueError("Ascend DMTP does not support HiCache")
+        for name in (
+            "SGLANG_DMTP_ASCEND_DRAFT_GRAPH",
+            "SGLANG_DMTP_ASCEND_TARGET_GRAPH",
+            "SGLANG_DMTP_ASCEND_DRAFT_PARITY_CHECK",
+            "SGLANG_DMTP_ASCEND_FIXED_SDPA_EAGER",
+        ):
+            if os.getenv(name, "0") not in ("0", "1"):
+                raise ValueError(f"{name} must be 0 or 1")
+        if os.getenv("DMTP_GRAPH_MODE", "on") not in ("on", "off", "target", "draft"):
+            raise ValueError("Unknown DMTP graph experiment mode")
+        if (
+            os.getenv("SGLANG_DMTP_ASCEND_DRAFT_PARITY_CHECK", "0") == "1"
+            and os.getenv("SGLANG_DMTP_ASCEND_DRAFT_GRAPH", "0") != "1"
+        ):
+            raise ValueError("Ascend draft parity requires the draft graph switch")
         graph_prototype = any(
             os.getenv(name, "0") == "1"
             for name in (
