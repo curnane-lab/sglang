@@ -209,3 +209,68 @@ removed rank-local control-file interface. New regressions cover mixed batches
 with complete and incomplete requests, the 32K final-chunk mask shape, and both
 startup validation layers. The complete manual suite passes **92 tests**: the
 71 pre-existing checks and 21 in `test_ascend_fixed_graph.py`.
+
+### Deferred-replay NPU validation, 2026-12-07
+
+The code at `d804b5c` was then exercised with real weights on two 910B3 devices
+(6 and 7), TP2, using the same 32K, level-3-checkpoint and 256-token-chunk
+recipe. The cold request emitted one token in **42.8271 s**. The repeated
+request hit **32,512 cached tokens** and emitted 32 tokens in **24.1037 s**.
+Both matched the archived independent no-spec reference token for token. Real
+target and draft graph replay was observed on both ranks, with startup-fixed
+`DMTP_GRAPH_MODE=on` and no unexpected graph fallback.
+
+Each rank archived 137 complete phase records: 131 EXTEND records and six
+DECODE records. The EXTEND sequence consists of an initial one-token health
+probe, 128 cold target chunks, one prefix-hit chunk and a final one-token
+health probe. Excluding the two health probes, the first **127 cold chunks
+performed zero native-MTP forwards**, the cold final chunk performed **128**,
+and the prefix-hit chunk performed **128**. This directly confirms deferred
+reconstruction on the NPU rather than inferring it from the CPU operation
+count.
+
+The 24.1037-second prefix hit includes a **21.94-second first DECODE round**;
+the remaining five rounds took **72–77 ms** per rank. It is therefore not a
+steady-state cache-hit latency claim, and the cause of that first-round tail
+is not established by this test. The second 32K run also required SIGKILL
+during harness shutdown after 180 seconds; all requests and the health check
+had completed, but this is not a successful graceful-shutdown test.
+
+### Profiling-off performance at `d804b5c`, 2026-12-07
+
+All four configurations were rerun sequentially on the same 910B3 devices 6
+and 7 with DMTP phase-event profiling and draft parity checks disabled. The
+recipe is Qwen3.6-27B BF16 TP2, greedy sampling, eager prefill, overlap off and
+full decode graphs at B1/B2. Each configuration ran independent-process
+warmups, two 256-token measurement rounds per batch size, a B2-to-B1 request
+slot change, a 4352-token window crossing and a post-window reuse request.
+TPOT below is mean request `e2e_latency / 256`, including prefill.
+
+| Configuration | B1 TPOT | B1 speedup vs no-spec | B2 TPOT | B2 speedup vs no-spec |
+| --- | ---: | ---: | ---: | ---: |
+| No-spec graph | 35.5210 ms | 1.0000x | 36.5398 ms | 1.0000x |
+| DMTP target graph + fixed eager draft | 18.6520 ms | 1.9044x | 20.1874 ms | 1.8100x |
+| DMTP target + draft graph | 14.4207 ms | 2.4632x | 16.2932 ms | 2.2426x |
+| DFlash2 target + draft graph | 23.7039 ms | 1.4985x | 28.1156 ms | 1.2996x |
+
+Keeping target graph and the fixed draft-attention layout constant, enabling
+the DMTP draft graph improved TPOT by **1.2934x at B1** and **1.2390x at B2**.
+DMTP target+draft was **1.6437x / 1.7256x** DFlash2's TPOT at B1/B2. Mean
+accept lengths were 5.3333 / 5.2148 for both DMTP modes and 2.4381 / 2.1994
+for DFlash2. All 11 requests in each speculative configuration matched the
+corresponding no-spec reference token for token. All 11 DMTP graph/fixed-eager
+pairs also matched with unchanged accept lengths. Target and draft replay was
+confirmed independently on both TP ranks at B1 and B2 in every relevant graph
+configuration, including both DFlash2 runners; no unexpected fallback or
+parity/profiling records were present.
+
+The single 4352-token window-crossing request also matched exactly in every
+speculative configuration. Its wall times were 154.8934 s for no-spec,
+43.2836 s for DMTP target+draft, 56.2593 s for DMTP target+fixed-eager and
+42.1530 s for DFlash2. DMTP target+draft was therefore about 2.7% slower than
+DFlash2 on this long-generation case despite its higher mean accept length
+(7.1815 versus 5.7566); the short-request B1/B2 wins must not be generalized
+to every workload. No-spec exited normally on SIGTERM. All three speculative
+servers required SIGKILL during harness shutdown after their requests and
+health checks had passed, so graceful speculative shutdown remains an open
+issue. These results do not establish B>2, sampling or production-load SLAs.
