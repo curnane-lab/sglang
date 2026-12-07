@@ -61,6 +61,10 @@ def validate_recipe():
     if cfg("quantization") is not None:
         raise ValueError("DMTP requires unquantized weights")
     if backend == "ascend":
+        if os.getenv("DMTP_GRAPH_CONTROL_FILE") is not None:
+            raise ValueError(
+                "DMTP_GRAPH_CONTROL_FILE was removed; use DMTP_GRAPH_MODE on every rank"
+            )
         if cfg("enable_strict_thinking"):
             raise ValueError("Ascend DMTP does not support enable_strict_thinking")
         if cfg("enable_hierarchical_cache"):

@@ -239,11 +239,11 @@ class DMTPWorkerV2(DFlashWorkerV2):
         mode = self.__dict__.get("_graph_experiment_selected_mode")
         if mode is not None:
             return mode
-        selected = os.getenv("DMTP_GRAPH_MODE")
-        path = os.getenv("DMTP_GRAPH_CONTROL_FILE")
-        if selected and path:
-            raise ValueError("Use only one DMTP graph mode selector")
-        mode = selected or (Path(path).read_text().strip() if path else "on")
+        if os.getenv("DMTP_GRAPH_CONTROL_FILE") is not None:
+            raise ValueError(
+                "DMTP_GRAPH_CONTROL_FILE was removed; use DMTP_GRAPH_MODE on every rank"
+            )
+        mode = os.getenv("DMTP_GRAPH_MODE", "on")
         if mode not in ("on", "off", "target", "draft"):
             raise ValueError(f"Unknown DMTP graph experiment mode: {mode}")
         self._graph_experiment_selected_mode = mode
@@ -322,7 +322,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
             os.getenv(f"SGLANG_DMTP_ASCEND_{part.upper()}_GRAPH", "0") == "1"
             for part in ("target", "draft")
         )
-        if not requested and not os.getenv("DMTP_GRAPH_CONTROL_FILE"):
+        if not requested:
             return
         mode = self._graph_experiment_mode()
         from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (

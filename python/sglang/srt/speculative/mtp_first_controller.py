@@ -1,6 +1,7 @@
 """Tensor-parallel synchronous batched MTP-first controller with per-request state."""
 
 import os
+from copy import copy
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -289,6 +290,50 @@ class MTPFirstController:
         cache = getattr(self, "target_hidden_cache", None)
         if cache is not None:
             cache.index_copy_(0, batch.out_cache_loc.long(), final)
+        if getattr(self, "ascend_backend", False) or getattr(
+            self, "ascend_sequential", False
+        ):
+            complete = [
+                prefix + n == len(req.full_untruncated_fill_ids)
+                if hasattr(req, "full_untruncated_fill_ids")
+                else True
+                for req, prefix, n in zip(batch.reqs, prefixes, lengths)
+            ]
+            if not all(complete):
+                if cache is None:
+                    raise ValueError(
+                        "Chunked Ascend DMTP prefill requires target normalized-hidden cache"
+                    )
+                ready = [i for i, is_complete in enumerate(complete) if is_complete]
+                if not ready:
+                    self.final_hidden = None
+                    return
+                rows = torch.cat(
+                    [
+                        torch.arange(
+                            sum(lengths[:i]),
+                            sum(lengths[: i + 1]),
+                            device=final.device,
+                        )
+                        for i in ready
+                    ]
+                )
+                requests = torch.tensor(ready, device=anchor.device)
+                batch = copy(batch)
+                batch.reqs = [batch.reqs[i] for i in ready]
+                batch.req_pool_indices = batch.req_pool_indices.index_select(
+                    0, requests
+                )
+                batch.input_ids = batch.input_ids.index_select(0, rows)
+                batch.out_cache_loc = batch.out_cache_loc.index_select(0, rows)
+                batch.extend_lens = [lengths[i] for i in ready]
+                batch.prefix_lens = [prefixes[i] for i in ready]
+                final = final.index_select(0, rows)
+                anchor = anchor.index_select(0, requests)
+                if self.trace_dir:
+                    features = features.index_select(0, rows)
+                lengths = [lengths[i] for i in ready]
+                prefixes = [prefixes[i] for i in ready]
         anchors = anchor.flatten()
         tokens, hidden_rows, slots, native_prefixes, native_lengths, start = (
             [],

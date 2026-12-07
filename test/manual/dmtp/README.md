@@ -48,12 +48,12 @@ its fixed attention metadata. Selector execution, native MTP commit, draft KV
 append and prefill remain outside these graphs. This is not full DMTP graph mode
 and does not enable the legacy CUDA/FA3 graph switches.
 
-Select `off`, `target`, `draft`, or `on` once at startup with `DMTP_GRAPH_MODE`.
-The default is `on`, subject to the two independent feature switches above.
-`DMTP_GRAPH_CONTROL_FILE` is a legacy alternative and is read only once during
-initialization. Runtime edits do not switch modes; use separate server processes
-for A/B tests. An enabled part must have a real full decode graph runner and eager
-prefill runner. Every disabled part is explicitly barred from decode replay,
+Select `off`, `target`, `draft`, or `on` once at startup with `DMTP_GRAPH_MODE`
+on every TP rank. The default is `on`, subject to the two independent feature
+switches above. `DMTP_GRAPH_CONTROL_FILE` was removed and is rejected at startup:
+rank-local files must not select different graph modes. Use separate server
+processes for A/B tests. An enabled part must have a real full decode graph
+runner and eager prefill runner. Every disabled part is explicitly barred from decode replay,
 including a full target runner when only draft is enabled. Startup rejects an
 unknown runner or a prefill graph instead of failing in the scheduler.
 
@@ -79,11 +79,14 @@ performance measurements.
 
 Ascend native-MTP prefill and prefix-cache hits rebuild all native tokens in
 256-token continuation chunks whenever a prefix is present or the input exceeds
-one chunk. This bounds a single request's causal mask to 256 by 512 bool entries
-(128 KiB), including the first 32K prefill, instead of materializing a 32K-square
-1 GiB mask. It does not yet reuse native prefix KV: the whole native sequence is
-still replayed in bounded chunks. Small inputs without a prefix retain the
-original single-pass native path.
+one chunk. During target-chunked cold prefill, intermediate chunks only populate
+the target normalized-hidden cache; each request rebuilds native MTP once when
+its final target chunk arrives. Each native chunk reads its complete KV history,
+so its bool causal mask is `query_width × (prefix + query_width)`, not a fixed
+256 by 512 entries. The final chunk of a 32K request uses a `256 × 32768` bool
+mask (8 MiB), 128 times smaller than the original 32K-square 1 GiB mask. Native
+prefix KV is not reused: the whole native sequence is still replayed in bounded
+chunks. Small inputs without a prefix retain the original single-pass native path.
 
 ### Validation snapshot, 2026-12-06
 
@@ -159,8 +162,8 @@ selected fixed-layout eager reference exactly. The original switch value was
 restored after the check. A separate dummy-weight draft-only startup test showed
 real draft replay with no target replay. The target/fixed-eager run archived 905
 complete phase records per TP rank, including the final EXTEND record, without an
-extra flush request. The complete manual suite passes **87 tests**: 71 pre-existing
-checks and 16 in `test_ascend_fixed_graph.py`.
+extra flush request. At commit `2ad2821`, the complete manual suite passed
+**87 tests**: 71 pre-existing checks and 16 in `test_ascend_fixed_graph.py`.
 
 This follow-up covers B2-to-B1 slot changes and generation across the 4096-token
 draft window. It does not establish B>2, sampling, or production-load SLAs, and
@@ -186,8 +189,23 @@ prefill chunks to create useful checkpoints.
 
 Target Full KV and Mamba state are reused at the 32512-token checkpoint. Native
 MTP prefix KV is **not** reused: native-MTP still rebuilds every native token in
-256-token continuation chunks. The code and regression tests bound a single
-request's causal mask to 128 KiB per chunk instead of a 1 GiB 32K-square mask;
-no unbounded-mask OOM occurred. No native forward-count or native event archive
+256-token continuation chunks. The final chunk's `256 × 32768` bool causal mask
+occupies 8 MiB instead of the original 1 GiB 32K-square mask; no unbounded-mask
+OOM occurred. No native forward-count or native event archive
 is claimed for this run. Real per-round timing-tail flushing is independently
 covered by the 905-record target/fixed-eager archive described above.
+
+### Cold-prefill and startup-mode follow-up, 2026-12-07
+
+A CPU replay through the actual controller compared 128 target chunks of 256
+tokens before and after this follow-up. Commit `2ad2821` invoked 8,256 native
+appends covering 2,113,536 tokens; deferred reconstruction invokes 128 appends
+covering exactly 32,768 tokens, a 64.5-times reduction in both counts. The final
+anchor, hidden state and normalized-hidden cache matched between the two runs.
+These are operation-count results, not an NPU latency claim.
+
+The graph mode is selected only from `DMTP_GRAPH_MODE`; startup rejects the
+removed rank-local control-file interface. New regressions cover mixed batches
+with complete and incomplete requests, the 32K final-chunk mask shape, and both
+startup validation layers. The complete manual suite passes **92 tests**: the
+71 pre-existing checks and 21 in `test_ascend_fixed_graph.py`.
